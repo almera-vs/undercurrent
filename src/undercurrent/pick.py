@@ -132,6 +132,11 @@ VARIANTS: tuple[Variant, ...] = (
     Variant("state_signals", (*_STATE_ONLY, "signal_effect"), True),
     Variant("state_events", (*_STATE_ONLY, *EVENT_FEATURES), True),
     Variant("state_fundamentals", (*_STATE_ONLY, *FUNDAMENTAL_FEATURES), True),
+    Variant(
+        "state_all",
+        (*_STATE_ONLY, "signal_effect", *EVENT_FEATURES, *FUNDAMENTAL_FEATURES),
+        True,
+    ),
 )
 BASE = VARIANTS[0]
 # the features read from reports
@@ -269,11 +274,15 @@ class Model:
         return np.asarray(z[:, self.cols] @ self.weights, dtype=np.float64)
 
     def expected(self, z: FloatArray, scale: FloatArray | None = None) -> FloatArray:
-        """Expected 20-session excess return over WIG, from the score."""
-        e = self.intercept + self.slope * self.score(z)
+        """Expected 20-session excess return over WIG, from the score.
+
+        For scaled variants only the score term is multiplied by ``scale`` (σ), so the
+        unforecastable universe-vs-WIG intercept never scrambles cross-sectional ranks.
+        """
+        s = self.score(z)
         if self.variant.scaled and scale is not None:
-            e = e * scale
-        return np.asarray(e, dtype=np.float64)
+            s = s * scale
+        return np.asarray(self.intercept + self.slope * s, dtype=np.float64)
 
 
 def _stack(
@@ -295,18 +304,19 @@ def _stack(
 def fit_ridge(weeks: list[Week], penalty: float, variant: Variant = BASE) -> Model:
     """Ridge on the pooled cross-sections; then a least-squares map from score to excess.
 
-    For a scaled variant the map is fitted on excess ÷ σ, so a score means the same
-    risk-adjusted result for a calm stock and a wild one.
+    Regularization scales with average cross-section size (not total stock-weeks) so more
+    years of history progressively reduce shrinkage. For a scaled variant the map scales only
+    the score by σ (keeping the intercept unscaled so past market-size drift never flips
+    cross-sectional rankings).
     """
     x_all, y_rank, y, scale = _stack(weeks)
     cols = [ALL_FEATURES.index(f) for f in variant.features]
     x = x_all[:, cols]
-    if variant.scaled:
-        y = y / scale
     k = x.shape[1]
-    n = max(len(x), 1)
-    w = np.linalg.solve(x.T @ x + penalty * n / 100 * np.eye(k), x.T @ y_rank)
-    s = x @ w
+    n_weeks = max(len(weeks), 1)
+    avg_cs = max(len(x) / n_weeks, 1.0)
+    w = np.linalg.solve(x.T @ x + penalty * avg_cs * np.eye(k), x.T @ y_rank)
+    s = (x @ w) * (scale if variant.scaled else 1.0)
     if len(s) > 2 and np.var(s) > 0:
         slope = float(np.cov(s, y, ddof=0)[0, 1] / np.var(s))
         intercept = float(np.mean(y) - slope * np.mean(s))
@@ -338,22 +348,48 @@ def _known_before(weeks: list[Week], panel: Panel, t_cut: int) -> list[Week]:
     return [w for w in weeks if w.t + ENTRY_LAG + HORIZON < t_cut]
 
 
+def _choose_penalty(weeks: list[Week], panel: Panel, variant: Variant) -> tuple[float, float]:
+    """Best penalty on the purged validation year of ``weeks`` and its mean validation IC."""
+    val = weeks[-VALIDATION_WEEKS:]
+    fit_on = _known_before(weeks[:-VALIDATION_WEEKS], panel, val[0].t)
+    default_p = PENALTIES[len(PENALTIES) // 2]
+    if len(fit_on) < MIN_TRAIN_WEEKS // 2:
+        return default_p, -math.inf
+    scores = []
+    for p in PENALTIES:
+        m = fit_ridge(fit_on, p, variant)
+        ics = [rank_ic(m.expected(w.z, w.scale), w.y) for w in val]
+        scores.append(float(np.nanmean(ics)) if np.isfinite(ics).any() else -math.inf)
+    i = int(np.argmax(scores))
+    return PENALTIES[i], scores[i]
+
+
 def choose_model(weeks: list[Week], panel: Panel, variant: Variant = BASE) -> Model | None:
     """Pick the penalty on the last year of ``weeks`` (purged), then refit on all of them."""
     if len(weeks) < MIN_TRAIN_WEEKS:
         return None
-    val = weeks[-VALIDATION_WEEKS:]
-    fit_on = _known_before(weeks[:-VALIDATION_WEEKS], panel, val[0].t)
-    best = PENALTIES[len(PENALTIES) // 2]
-    if len(fit_on) >= MIN_TRAIN_WEEKS // 2:
-        scores = []
-        for p in PENALTIES:
-            m = fit_ridge(fit_on, p, variant)
-            ics = [rank_ic(m.score(w.z), w.y) for w in val]
-            scores.append(np.nanmean(ics) if np.isfinite(ics).any() else -np.inf)
-        best = PENALTIES[int(np.argmax(scores))]
+    best, _ = _choose_penalty(weeks, panel, variant)
     model = fit_ridge(weeks, best, variant)
     model.errors = calibrate_bands(weeks, panel, variant, best)
+    return model
+
+
+def choose_variant_model(
+    weeks: list[Week], panel: Panel, variants: tuple[Variant, ...] = VARIANTS
+) -> Model | None:
+    """Pick both variant and penalty strictly on purged past validation data (no OOS lookahead).
+
+    Ties go to the simpler (earlier) variant.
+    """
+    if len(weeks) < MIN_TRAIN_WEEKS:
+        return None
+    best_v, best_p, best_ic = variants[0], PENALTIES[len(PENALTIES) // 2], -math.inf
+    for v in variants:
+        p, ic = _choose_penalty(weeks, panel, v)
+        if ic > best_ic + 1e-12:
+            best_v, best_p, best_ic = v, p, ic
+    model = fit_ridge(weeks, best_p, best_v)
+    model.errors = calibrate_bands(weeks, panel, best_v, best_p)
     return model
 
 
@@ -439,13 +475,14 @@ def pick_with_hysteresis(
     expected: FloatArray,
     costs: FloatArray | None = None,
 ) -> tuple[Holding, bool]:
-    """Keep the current pick unless the leader beats it by more than its round trip.
+    """Keep the current pick unless the best net-of-cost candidate beats it.
 
     ``costs`` are the stocks' own round-trip costs; without them every stock costs ``COST``.
     """
-    lead = int(np.argmax(expected))
+    c_arr = costs if costs is not None else np.full(len(expected), COST, dtype=np.float64)
+    lead = int(np.argmax(expected - c_arr))
     leader = Holding(int(stocks[lead]), float(expected[lead]))
-    lead_cost = float(costs[lead]) if costs is not None else COST
+    lead_cost = float(c_arr[lead])
     if held is not None:
         where = np.nonzero(stocks == held.stock)[0]
         if len(where):
@@ -465,19 +502,33 @@ class Backtest:
     forecasts: list[basket.Forecast] = field(default_factory=list)  # what the basket reads
 
 
+def _sectors_for(panel: Panel, t: int, rows: npt.NDArray[np.int64]) -> tuple[str, ...] | None:
+    sec = getattr(panel, "sector", None)
+    if sec is None:
+        return None
+    return tuple(str(sec[int(r), t] or "") for r in rows)
+
+
 def _cost_of(w: Week, stock: int) -> float:
     where = np.nonzero(w.stocks == stock)[0]
     return float(w.cost[where[0]]) if len(where) else COST
 
 
 def walk_forward(
-    weeks: list[Week], panel: Panel, penalty: float | None = None, variant: Variant = BASE
+    weeks: list[Week],
+    panel: Panel,
+    penalty: float | None = None,
+    variant: Variant | None = BASE,
+    *,
+    light: bool = False,
 ) -> Backtest:
     """Yearly re-fits on purged history; weekly picks with hysteresis, net of costs.
 
     ``penalty`` fixes the ridge penalty (used to count the trials for the deflated Sharpe);
-    by default it is chosen on each training history. Every purchase pays the round-trip
-    cost of the stock bought.
+    by default it is chosen on each training history. With ``variant=None``, the variant is
+    also chosen per year on purged past validation data (zero OOS lookahead). Every purchase
+    pays the round-trip cost of the stock bought. ``light=True`` computes only the net
+    returns and forecasts needed for trial accounting (skipping diagnostics and feature ICs).
     """
     bt = Backtest(feature_ic={f: [] for f in ALL_FEATURES})
     years = sorted({w.day.year for w in weeks})
@@ -488,36 +539,61 @@ def walk_forward(
         test = [w for w in weeks if w.day.year == y]
         start = test[0].t
         train = _known_before([w for w in weeks if w.day.year < y], panel, start)
-        model = (
-            fit_ridge(train, penalty, variant)
-            if penalty is not None and len(train) >= MIN_TRAIN_WEEKS
-            else choose_model(train, panel, variant)
-            if penalty is None
-            else None
-        )
+        if variant is None:
+            model = choose_variant_model(train, panel)
+        elif penalty is not None:
+            model = fit_ridge(train, penalty, variant) if len(train) >= MIN_TRAIN_WEEKS else None
+        else:
+            model = choose_model(train, panel, variant)
         if model is None:
             continue
-        mom = fit_ridge(train, 1.0)
-        mom.weights = np.zeros(len(FEATURES))
-        mom.weights[mom_col] = 1.0
-        xs, _, ys, _ = _stack(train)
-        s = xs[:, mom_col]
-        if len(s) > 2 and np.var(s) > 0:
-            mom.slope = float(np.cov(s, ys, ddof=0)[0, 1] / np.var(s))
-            mom.intercept = float(np.mean(ys) - mom.slope * np.mean(s))
+        mom: Model | None = None
+        if not light:
+            mom_w = np.zeros(len(FEATURES))
+            mom_w[mom_col] = 1.0
+            xs, _, ys, _ = _stack(train)
+            s = xs[:, mom_col]
+            if len(s) > 2 and np.var(s) > 0:
+                mom_slope = float(np.cov(s, ys, ddof=0)[0, 1] / np.var(s))
+                mom_intercept = float(np.mean(ys) - mom_slope * np.mean(s))
+            else:
+                mom_slope, mom_intercept = 0.0, 0.0
+            mom = Model(
+                weights=mom_w,
+                penalty=0.0,
+                intercept=mom_intercept,
+                slope=mom_slope,
+                train_weeks=len(train),
+                variant=BASE,
+            )
         for k, w in enumerate(test):
             nxt = test[k + 1].t if k + 1 < len(test) else _next_rebalance(weeks, w.t, panel)
             exp_m = model.expected(w.z, w.scale)
             held, switched = pick_with_hysteresis(held, w.stocks, exp_m, w.cost)
+            gross = hold_excess(panel, held.stock, w.t, nxt)
+            cost = _cost_of(w, held.stock)
+            bt.forecasts.append(
+                basket.Forecast(
+                    w.t,
+                    w.day,
+                    nxt,
+                    w.stocks,
+                    exp_m,
+                    w.cost,
+                    w.scale,
+                    _sectors_for(panel, w.t, w.stocks),
+                )
+            )
+            if light:
+                bt.rows.append({"day": w.day, "net": gross - (cost if switched else 0.0)})
+                continue
+            assert mom is not None
             held_mom, switched_mom = pick_with_hysteresis(
                 held_mom, w.stocks, mom.expected(w.z), w.cost
             )
-            gross = hold_excess(panel, held.stock, w.t, nxt)
             gross_mom = hold_excess(panel, held_mom.stock, w.t, nxt)
-            cost = _cost_of(w, held.stock)
             cost_mom = _cost_of(w, held_mom.stock)
             universe_rets = [hold_excess(panel, int(i), w.t, nxt) for i in w.stocks]
-            bt.forecasts.append(basket.Forecast(w.t, w.day, nxt, w.stocks, exp_m, w.cost, w.scale))
             alpha = aci_alpha(bt.misses, w.t)
             cov = coverage(model, w, alpha)
             if math.isfinite(cov):
@@ -893,7 +969,9 @@ def _basket_now(
     scale: FloatArray,
     held: dict[int, float],
 ) -> tuple[pl.DataFrame, float]:
-    f = basket.Forecast(t_now, panel.cal[t_now], t_now, rows, exp, costs, scale)
+    f = basket.Forecast(
+        t_now, panel.cal[t_now], t_now, rows, exp, costs, scale, _sectors_for(panel, t_now, rows)
+    )
     new, cost = basket.step(f, held)
     pos = {int(s): k for k, s in enumerate(rows)}
     df = pl.DataFrame(
@@ -919,6 +997,67 @@ def _basket_now(
         },
     )
     return df, cost
+
+
+def _frozen_week_basket(
+    panel: Panel,
+    day: date,
+    basket_live: pl.DataFrame | None,
+    scores: pl.DataFrame,
+) -> tuple[pl.DataFrame, float] | None:
+    """On Tue–Fri, keep Monday's recorded live basket frozen instead of rebalancing mid-week."""
+    if basket_live is None or not basket_live.height or is_rebalance_day(panel, day):
+        return None
+    same_week = basket_live.filter(pl.col("week") <= day)
+    if not same_week.height:
+        return None
+    last_week = same_week["week"].max()
+    if not isinstance(last_week, date) or last_week.isocalendar()[:2] != day.isocalendar()[:2]:
+        return None
+    g = same_week.filter(pl.col("week") == last_week)
+    has_rank = "rank" in g.columns and g["rank"].null_count() < g.height
+    g = g.sort("rank") if has_rank else g.sort("weight", descending=True)
+    score_by_isin = (
+        {
+            r["isin"]: (r["expected"], r["cost"])
+            for r in scores.select("isin", "expected", "cost").iter_rows(named=True)
+        }
+        if scores.height
+        else {}
+    )
+    rows = []
+    for r in g.iter_rows(named=True):
+        exp_val, cost_val = score_by_isin.get(r["isin"], (math.nan, COST))
+        w = float(r["weight"])
+        rows.append(
+            {
+                "isin": r["isin"],
+                "ticker": r["ticker"],
+                "weight": w,
+                "expected": float(exp_val),
+                "cost": float(cost_val),
+                "held_before": w,
+            }
+        )
+    paid = (
+        float(g["trade_cost"][0])
+        if "trade_cost" in g.columns and g["trade_cost"][0] is not None
+        else 0.0
+    )
+    return (
+        pl.DataFrame(
+            rows,
+            schema={
+                "isin": pl.String,
+                "ticker": pl.String,
+                "weight": pl.Float64,
+                "expected": pl.Float64,
+                "cost": pl.Float64,
+                "held_before": pl.Float64,
+            },
+        ),
+        paid,
+    )
 
 
 def _headline(basket_now: pl.DataFrame, scores: pl.DataFrame) -> dict[str, Any]:
@@ -993,8 +1132,12 @@ def basket_live_results(panel: Panel, live: pl.DataFrame | None) -> pl.DataFrame
             for s, w in zip(g["isin"], g["weight"], strict=True)
             if s in pos
         ]
+        invested = float(sum(w for w, _ in parts))
         known = [(w, x) for w, x in parts if math.isfinite(x)]
-        gross = float(sum(w * x for w, x in known)) if known else math.nan
+        known_w = float(sum(w for w, _ in known))
+        gross = (
+            float(sum(w * x for w, x in known) * (invested / known_w)) if known_w > 0 else math.nan
+        )
         paid = float(g["trade_cost"][0]) if "trade_cost" in g.columns else 0.0
         # the best-ranked name; weeks recorded before ranks were kept: the largest weight
         has_rank = "rank" in g.columns and g["rank"].null_count() < g.height
@@ -1040,17 +1183,25 @@ def _compute(
     panel = build_panel(inputs)
     weeks = build_weeks(panel)
     runs = {v.name: walk_forward(weeks, panel, variant=v) for v in VARIANTS}
-    # The best out-of-sample rank IC wins; a richer variant must beat the simpler ones.
-    variant = BASE
-    for v in VARIANTS[1:]:
-        if _mean_ic(runs[v.name]) > _mean_ic(runs[variant.name]):
-            variant = v
-    bt = runs[variant.name]
-    trials = [
-        np.array([r["net"] for r in walk_forward(weeks, panel, p, v).rows], dtype=np.float64)
-        for v in VARIANTS
-        for p in PENALTIES
+    # Walk-forward chooses both variant and penalty per year strictly on purged past history
+    # (never peeking at full-sample OOS IC).
+    bt = walk_forward(weeks, panel, variant=None)
+    t_now = len(panel.cal) - 1
+    final = choose_variant_model(_known_before(weeks, panel, t_now + 1), panel, VARIANTS)
+    variant = final.variant if final is not None else BASE
+    trial_variants = (
+        VARIANTS
+        if inputs.state is not None
+        else tuple(
+            v
+            for v in VARIANTS
+            if v.name in ("base", "state_events", "state_fundamentals", "state_all")
+        )
+    )
+    trial_bts = [
+        walk_forward(weeks, panel, p, v, light=True) for v in trial_variants for p in PENALTIES
     ]
+    trials = [np.array([r["net"] for r in tbt.rows], dtype=np.float64) for tbt in trial_bts]
     trials.append(np.array([r["momentum_net"] for r in bt.rows], dtype=np.float64))
     summary = summarise(bt, trials)
     ablation = pl.DataFrame(
@@ -1076,8 +1227,6 @@ def _compute(
             for v in VARIANTS
         ]
     )
-    t_now = len(panel.cal) - 1
-    final = choose_model(_known_before(weeks, panel, t_now + 1), panel, variant)
     ledger_cov = ledger_coverage(panel, ledger)
     alpha_now = aci_alpha(_history(bt, ledger_cov), t_now + 1)
     regime_now = regime_of(panel, t_now) if t_now >= 0 else None
@@ -1114,8 +1263,12 @@ def _compute(
                     **{f"c_{f}": contrib[order, j] for j, f in enumerate(final.features)},
                 }
             )
-            held = _held_from(panel, basket_live, panel.cal[t_now])
-            basket_now, basket_cost = _basket_now(panel, t_now, rows, exp, costs, scale, held)
+            frozen = _frozen_week_basket(panel, panel.cal[t_now], basket_live, scores)
+            if frozen is not None:
+                basket_now, basket_cost = frozen
+            else:
+                held = _held_from(panel, basket_live, panel.cal[t_now])
+                basket_now, basket_cost = _basket_now(panel, t_now, rows, exp, costs, scale, held)
     feats = list(variant.features)
     model_df = pl.DataFrame(
         {
@@ -1146,9 +1299,24 @@ def _compute(
     basket_bt = pl.DataFrame(b_rows) if b_rows else pl.DataFrame()
     if basket_bt.height:
         days = basket_bt["day"].to_list()
-        bv = net_verdict(basket_bt["net"].to_numpy().astype(np.float64), days)
+        b_net = basket_bt["net"].to_numpy().astype(np.float64)
+        bv = net_verdict(b_net, days)
         # against the universe it is chosen from: what the ranking itself added
         av = net_verdict(basket_bt["active"].to_numpy().astype(np.float64), days)
+        # Deflated Sharpe for the basket itself, across all (variant, penalty) basket trials.
+        b_trial_srs = []
+        for tbt in trial_bts:
+            tr_rows, _ = basket.walk(panel, tbt.forecasts)
+            r_arr = np.array([r["net"] for r in tr_rows], dtype=np.float64)
+            r_arr = r_arr[np.isfinite(r_arr)]
+            if len(r_arr) > 2 and np.std(r_arr) > 0:
+                b_trial_srs.append(float(np.mean(r_arr) / np.std(r_arr, ddof=1)))
+        b_ok = b_net[np.isfinite(b_net)]
+        b_dsr = (
+            study.deflated_sharpe(b_ok, len(b_trial_srs), float(np.var(b_trial_srs, ddof=1)))
+            if len(b_trial_srs) > 1 and len(b_ok) > 3
+            else math.nan
+        )
         summary |= (
             {f"basket_{k}": v for k, v in bv.items()}
             | {f"basket_active_{k}": av[k] for k in ("verdict", "mean_net", "p_value", "total_net")}
@@ -1156,6 +1324,7 @@ def _compute(
                 "basket_turnover": float(basket_bt["turnover"].mean()),  # type: ignore[arg-type]
                 "basket_names": float(basket_bt["names"].mean()),  # type: ignore[arg-type]
                 "basket_cost_total": float(basket_bt["cost"].sum()),
+                "basket_deflated_sharpe": None if not math.isfinite(b_dsr) else b_dsr,
             }
         )
     # The basket is the decision: its verdict is the headline one,
@@ -1231,14 +1400,15 @@ def run_pick(duckdb_file: Path, work: Path, data_dir: Path, day: date) -> Path:
     basket_live = lake.read_state(data_dir, BASKET_STATE)
     if basket_live is not None:
         basket_live = basket_live.filter(pl.col("week") <= day)
-    out = compute(load_inputs(duckdb_file, as_of), ledger, basket_live)
+    out = compute(load_inputs(duckdb_file, as_of, data_dir), ledger, basket_live)
     gold = work / "gold"
     if out["model"] is not None:
         record_forecasts(data_dir, out["panel"], out["scores"], out["summary"], day)
-        basket_live = (
-            record_basket(data_dir, out["panel"], out["basket_now"], out["basket_cost"], day, as_of)
-            or basket_live
+        recorded = record_basket(
+            data_dir, out["panel"], out["basket_now"], out["basket_cost"], day, as_of
         )
+        if recorded is not None:
+            basket_live = recorded
     out["summary"] |= headline_record(basket_live, out["summary"].get("headline_isin"))
     summary = pl.DataFrame([out["summary"]])
     lake.write_frame(summary, gold / "pick_summary.parquet")

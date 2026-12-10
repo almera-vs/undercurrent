@@ -76,6 +76,19 @@ def _risk_ratio(f: FloatArray, lo: int, hi: int) -> float:
     return float(sd[0] / sd[1]) if sd[1] > 0 else DEFAULT_RISK_RATIO
 
 
+def _factor_corr(f: FloatArray, lo: int, hi: int) -> FloatArray:
+    """Factor correlation matrix on the training window (identity with too little history)."""
+    k = f.shape[1]
+    eye = np.eye(k, dtype=np.float64)
+    w = f[lo:hi]
+    ok = np.isfinite(w).all(axis=1)
+    if ok.sum() < 250 or k < 2:
+        return eye
+    with np.errstate(invalid="ignore", divide="ignore"):
+        c = np.corrcoef(w[ok], rowvar=False)
+    return np.asarray(c, dtype=np.float64) if np.isfinite(c).all() else eye
+
+
 @dataclass
 class _State:
     """Filter state for every stock and every q being run."""
@@ -103,6 +116,7 @@ def _run(
     lo: int,
     hi: int,
     state: _State | None = None,
+    corr: FloatArray | None = None,
 ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, _State]:
     """Filter sessions ``lo .. hi-1`` for every q in ``qs`` at once.
 
@@ -110,6 +124,7 @@ def _run(
     (stocks × q × sessions), the pooled predictive log-likelihood per q, and the end state.
     """
     n, k, g = ret.shape[0], f.shape[1], len(qs)
+    f_corr = np.eye(k, dtype=np.float64) if corr is None else corr
     span = hi - lo
     beta_out = np.full((n, g, span, k), np.nan)
     v_out = np.full((n, g, span), np.nan)
@@ -135,7 +150,10 @@ def _run(
         r = ret[:, t]
         known = np.isfinite(r) & np.isfinite(hi_)
         hi0 = np.where(known, hi_, 1.0)[:, None]
-        resid_var = np.maximum(hi0 - (b**2 * hf).sum(axis=2), R_FLOOR * hi0)
+        sd_f = np.sqrt(np.maximum(hf, 0.0))
+        cov_f = f_corr * np.outer(sd_f, sd_f)
+        factor_var = np.einsum("ngi,ij,ngj->ng", b, cov_f, b)
+        resid_var = np.maximum(hi0 - factor_var, R_FLOOR * hi0)
         fp = p @ ft  # n × g × k
         s = fp @ ft + resid_var
         v = np.where(known, r, 0.0)[:, None] - b @ ft
@@ -183,14 +201,15 @@ def kalman_betas(
     for start, end in year_starts(cal):
         lo = max(0, start - TRAIN)
         ratio = _risk_ratio(factors, lo, start)
+        corr = _factor_corr(factors, lo, start)
         q = Q_DEFAULT
         if start > lo:
-            *_, ll, _ = _run(ret, h_pred, factors, hf_pred, seg, qs, ratio, lo, start)
+            *_, ll, _ = _run(ret, h_pred, factors, hf_pred, seg, qs, ratio, lo, start, corr=corr)
             if np.any(ll != 0):
                 q = float(qs[int(np.argmax(ll))])
         chosen[cal[start].year] = q
         b, v, s, _, state = _run(
-            ret, h_pred, factors, hf_pred, seg, np.array([q]), ratio, start, end, state
+            ret, h_pred, factors, hf_pred, seg, np.array([q]), ratio, start, end, state, corr=corr
         )
         beta[:, start:end] = b[:, 0]
         resid[:, start:end] = v[:, 0]

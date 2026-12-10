@@ -80,6 +80,11 @@ def _div(a: float | None, b: float | None) -> float | None:
     return a / b
 
 
+def _rev(d: dict[str, Any]) -> float | None:
+    r = d.get("revenue")
+    return r if _ok(r) else d.get("revenue_contracts")
+
+
 def is_financial(sector: str | None) -> bool:
     """GPW's financial sectors (banks, insurers, investment), where Altman's Z means nothing."""
     return bool(sector) and str(sector).strip().lower().startswith("finanse")
@@ -90,7 +95,10 @@ def shares_from_report(cur: dict[str, float | None]) -> float | None:
     w = cur.get("shares_weighted")
     if _ok(w) and w and w > 0:
         return float(w)
-    s = _div(cur.get("net_profit_parent"), cur.get("eps_basic"))
+    profit = cur.get("net_profit_parent")
+    if not _ok(profit):
+        profit = cur.get("net_profit")
+    s = _div(profit, cur.get("eps_basic"))
     return s if s is not None and s > 0 else None
 
 
@@ -127,9 +135,17 @@ def _present_value(fcf0: float, g: float, r: float) -> float:
 def implied_growth(fcf0: float | None, value: float | None, r: float) -> float | None:
     """Growth of free cash flow the price implies at discount rate ``r`` (bisection).
 
-    None without positive FCF; the range's ends when the price needs more or less than it.
+    None without positive FCF or when ``r <= TERMINAL_GROWTH``; the range's ends when the
+    price needs more or less than it.
     """
-    if not _ok(fcf0, value) or fcf0 is None or value is None or fcf0 <= 0 or value <= 0:
+    if (
+        not _ok(fcf0, value, r)
+        or fcf0 is None
+        or value is None
+        or fcf0 <= 0
+        or value <= 0
+        or r <= TERMINAL_GROWTH
+    ):
         return None
     lo, hi = GROWTH_RANGE
     if _present_value(fcf0, lo, r) >= value:
@@ -168,8 +184,9 @@ def piotroski(cur: dict[str, Any], prev: dict[str, Any]) -> dict[str, Any]:
         ratio(prev, "current_assets", "current_liabilities"),
     )
     sh, sh_prev = shares_from_report(cur), shares_from_report(prev)
-    gm, gm_prev = ratio(cur, "gross_profit", "revenue"), ratio(prev, "gross_profit", "revenue")
-    at, at_prev = ratio(cur, "revenue", "assets"), ratio(prev, "revenue", "assets")
+    rev, rev_prev = _rev(cur), _rev(prev)
+    gm, gm_prev = _div(cur.get("gross_profit"), rev), _div(prev.get("gross_profit"), rev_prev)
+    at, at_prev = _div(rev, cur.get("assets")), _div(rev_prev, prev.get("assets"))
     tests: dict[str, bool | None] = {
         "roa_positive": None if roa is None else roa > 0,
         "cfo_positive": None if not _ok(cfo) else cfo > 0,  # type: ignore[operator]
@@ -193,7 +210,7 @@ def altman(cur: dict[str, Any], market_cap: float | None) -> dict[str, Any] | No
         cur.get("current_liabilities"),
         cur.get("retained_earnings"),
         cur.get("operating_profit"),
-        cur.get("revenue"),
+        _rev(cur),
     )
     if not _ok(ta, tl, market_cap, *parts) or not ta or not tl:
         return None
@@ -225,11 +242,29 @@ def yields(
     earnings = None
     if gpw and _ok(gpw.get("pe"), gpw.get("market_value_pln")) and gpw["pe"] > 0:
         earnings = gpw["market_value_pln"] / gpw["pe"]
-    elif cur.get("net_profit_parent") is not None:
-        earnings = cur["net_profit_parent"]
+    else:
+        profit = cur.get("net_profit_parent")
+        if not _ok(profit):
+            profit = cur.get("net_profit")
+        # If GPW already has a newer financial report and shows no positive P/E (i.e. a TTM
+        # loss), do not mask the loss with a stale positive profit from the older annual report.
+        newer_gpw_loss = bool(
+            gpw is not None
+            and gpw.get("pe") is None
+            and gpw.get("report_date") is not None
+            and report is not None
+            and report.get("fiscal_year_end") is not None
+            and gpw["report_date"] > report["fiscal_year_end"]
+            and _ok(profit)
+            and profit > 0  # type: ignore[operator]
+        )
+        if _ok(profit) and not newer_gpw_loss:
+            earnings = profit
     book = gpw.get("book_value_pln") if gpw else None
     if not _ok(book):
         book = cur.get("equity_parent")
+    if not _ok(book):
+        book = cur.get("equity")
     fcf = free_cash_flow(cur) if report else None
     return {
         "market_cap": mcap,
@@ -249,7 +284,7 @@ def sector_group(sector: str | None) -> str | None:
     return str(sector).split(" - ")[0].strip() if sector else None
 
 
-def _rank(rows: list[dict[str, Any]], k: str) -> None:
+def _rank(rows: list[dict[str, Any]], k: str, *, set_group: bool = False) -> None:
     """``{k}_pct``: each row's percentile of ``k`` among its peers; sets ``peer_group``."""
     allv = np.array([r[k] for r in rows if _ok(r.get(k))], dtype=float)
     pools: dict[tuple[str, Any], list[float]] = {}
@@ -272,7 +307,10 @@ def _rank(rows: list[dict[str, Any]], k: str) -> None:
                 peers, group = np.array(pool, dtype=float), level
                 break
         r[f"{k}_pct"] = float((np.sum(peers < x) + 0.5 * np.sum(peers == x)) / len(peers))
-        r.setdefault("peer_group", group)
+        if set_group:
+            r["peer_group"] = group
+        else:
+            r.setdefault("peer_group", group)
 
 
 def percentiles(
@@ -282,7 +320,8 @@ def percentiles(
 
     Peers are the rows of the same GPW sector (``sector_code``) when it has ``MIN_PEERS``
     values, else of the same sector group (``sector_group``), else all rows; ``peer_group``
-    says which (``sector``, ``group`` or ``market``, from the first yield ranked).
+    says which (``sector``, ``group`` or ``market``, from ``value_score`` when ranked, else
+    from the first yield ranked).
     ``value_score`` is the mean percentile of ``VALUE_KEYS`` (at least two of them), and
     ``value_score_pct`` its own percentile among the same peers: a mean of percentiles
     bunches towards the middle, so "the cheapest fifth" is read from this rank.
@@ -292,7 +331,7 @@ def percentiles(
     for r in rows:
         ps = [float(r[f"{k}_pct"]) for k in VALUE_KEYS if r.get(f"{k}_pct") is not None]
         r["value_score"] = float(np.mean(ps)) if len(ps) >= 2 else None
-    _rank(rows, "value_score")
+    _rank(rows, "value_score", set_group=True)
     return rows
 
 
@@ -327,17 +366,37 @@ def report_on(reports: list[dict[str, Any]], day: date) -> dict[str, Any] | None
 # --------------------------------------------------------------------------- history
 
 
+def _sector_on(
+    isin: str,
+    day: date,
+    sectors: dict[str, tuple[int | None, str | None]],
+    sector_dates: dict[str, list[date]],
+    sector_history: dict[str, list[tuple[date, int | None, str | None]]] | None,
+) -> tuple[int | None, str | None]:
+    """Latest known sector on or before ``day``, falling back to ``sectors``."""
+    if sector_history is not None and isin in sector_history:
+        ds = sector_dates[isin]
+        pos = bisect.bisect_right(ds, day) - 1
+        if pos >= 0:
+            _, code, sec = sector_history[isin][pos]
+            return code, sec
+    return sectors.get(isin, (None, None))
+
+
 def history_events(
     prices: pl.DataFrame,
     statements: list[dict[str, Any]],
     sectors: dict[str, tuple[int | None, str | None]],
     calendar: list[date],
+    *,
+    sector_history: dict[str, list[tuple[date, int | None, str | None]]] | None = None,
 ) -> pl.DataFrame:
     """Valuation setups as study events, judged on the first session of every week.
 
     ``prices``: main-market isin, trade_date, close, known_at, market. Shares come from the
-    annual report here (GPW's table has no history), and the sector from GPW's latest table:
-    a company rarely changes sector, but that is today's classification applied to the past.
+    annual report here (GPW's table has no history); when ``sector_history`` is provided,
+    each week uses the latest sector known on or before that day, falling back to ``sectors``
+    only for dates before indicators collection began.
     """
     weeks = [
         d
@@ -347,6 +406,11 @@ def history_events(
     by_isin: dict[str, list[dict[str, Any]]] = {}
     for s in sorted(statements, key=lambda s: s["known_at"]):
         by_isin.setdefault(s["isin"], []).append(s)
+    sector_dates: dict[str, list[date]] = (
+        {isin: [d for d, _, _ in hist] for isin, hist in sector_history.items()}
+        if sector_history is not None
+        else {}
+    )
     px = prices.filter(pl.col("isin").is_in(list(by_isin)))
     close: dict[tuple[str, date], tuple[float, datetime, str]] = {
         (i, d): (c, k, m)
@@ -364,7 +428,7 @@ def history_events(
             rep = report_on(reps, day)
             if px_row is None or rep is None or rep["currency"] != "PLN":
                 continue
-            code, sector = sectors.get(isin, (None, None))
+            code, sector = _sector_on(isin, day, sectors, sector_dates, sector_history)
             y = yields(px_row[0], None, rep)
             if y["market_cap"] is None:
                 continue
@@ -381,7 +445,11 @@ def history_events(
         percentiles(cross, VALUE_KEYS)
         for r in cross:
             f = piotroski(r["_rep"]["cur"], r["_rep"]["prev"])
-            z = None if is_financial(r["sector"]) else altman(r["_rep"]["cur"], r["market_cap"])
+            z = (
+                None
+                if r["sector"] is None or is_financial(r["sector"])
+                else altman(r["_rep"]["cur"], r["market_cap"])
+            )
             states = {
                 "cheap_vs_sector": (r["value_score_pct"] or 0.0) >= CHEAP,
                 "quality": f["seen"] >= QUALITY_SEEN and f["score"] >= QUALITY,

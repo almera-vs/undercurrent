@@ -118,11 +118,11 @@ def test_hysteresis_uses_the_leaders_cost():
     assert pick.pick_with_hysteresis(held, stocks, exp, dear)[0].stock == 7  # +1 pp < 2 %
 
 
-def test_scaled_expected_is_score_map_times_sigma():
+def test_scaled_expected_scales_only_the_score_by_sigma():
     m = pick.Model(
         weights=np.ones(len(pick.VARIANTS[2].features)),
         penalty=1.0,
-        intercept=0.1,
+        intercept=-0.02,
         slope=0.5,
         train_weeks=50,
         variant=pick.VARIANTS[2],
@@ -130,9 +130,10 @@ def test_scaled_expected_is_score_map_times_sigma():
     z = np.zeros((2, len(pf.ALL_FEATURES)))
     z[1, 0] = 1.0
     scale = np.array([0.05, 0.10])
-    np.testing.assert_allclose(m.expected(z, scale), [0.1 * 0.05, 0.6 * 0.10])
-    flat = pick.Model(np.ones(len(pf.FEATURES)), 1.0, 0.1, 0.5, 50)
-    np.testing.assert_allclose(flat.expected(z, scale), [0.1, 0.6])
+    # intercept stays unscaled so negative drift never scrambles cross-sectional ranks
+    np.testing.assert_allclose(m.expected(z, scale), [-0.02, -0.02 + 0.5 * 1.0 * 0.10])
+    flat = pick.Model(np.ones(len(pf.FEATURES)), 1.0, -0.02, 0.5, 50)
+    np.testing.assert_allclose(flat.expected(z, scale), [-0.02, -0.02 + 0.5])
 
 
 def test_state_rows_from_the_future_are_cut_or_refused():

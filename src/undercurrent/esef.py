@@ -158,6 +158,7 @@ def _date(s: str) -> date:
 def facts_from_json(doc: dict[str, Any], filing: Filing) -> pl.DataFrame:
     """The headline facts of one xBRL-JSON document (see ``CONCEPTS``)."""
     rows: dict[str, dict[str, Any]] = {}
+    best_prec: dict[str, float] = {}
     for f in doc.get("facts", {}).values():
         dims = f.get("dimensions", {})
         name = CONCEPTS.get(dims.get("concept", ""))
@@ -186,9 +187,16 @@ def facts_from_json(doc: dict[str, Any], filing: Filing) -> pl.DataFrame:
         else:
             start, end = None, _date(period) - timedelta(days=1)
         key = f"{filing.id}:{name}:{start}:{end}:{unit}"
-        if key in rows:
-            continue
         dec = f.get("decimals")
+        dec_int = int(dec) if isinstance(dec, int | float) and math.isfinite(dec) else None
+        prec = (
+            math.inf
+            if isinstance(dec, str) and dec.strip().upper() == "INF"
+            else (float(dec_int) if dec_int is not None else -math.inf)
+        )
+        if key in rows and prec <= best_prec[key]:
+            continue
+        best_prec[key] = prec
         rows[key] = {
             "fact_key": key,
             "filing_id": filing.id,
@@ -199,7 +207,7 @@ def facts_from_json(doc: dict[str, Any], filing: Filing) -> pl.DataFrame:
             "period_end": end,
             "value": value,
             "unit": unit.removeprefix("iso4217:"),
-            "decimals": int(dec) if isinstance(dec, int | float) and math.isfinite(dec) else None,
+            "decimals": dec_int,
             "known_at": filing.added,
         }
     return pl.DataFrame(list(rows.values()), schema=FACT_SCHEMA).sort("fact_key")
@@ -282,11 +290,12 @@ def ingest(
     return {"filings": len(new_done), "facts": n_facts, "isin_links": len(new_leis)}
 
 
-def write_silver(root: Path, work: Path) -> Path:
+def write_silver(root: Path, work: Path, *, as_of: datetime | None = None) -> Path:
     """Every fact with every ISIN of its issuer, for dbt's ``fundamentals`` (empty if none)."""
     out = work / "silver" / "fundamentals.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
-    fundamentals_as_of(root, datetime.max.replace(tzinfo=UTC)).write_parquet(out)
+    cut = as_of if as_of is not None else datetime.max.replace(tzinfo=UTC)
+    fundamentals_as_of(root, cut).write_parquet(out)
     return out
 
 
@@ -477,11 +486,18 @@ def native_and_tagged(
     if cur is None:
         return main, None
 
-    def close(concept: str, duration: bool, tol: float) -> Any:
-        a = _value(main, concept, fy, cur, duration=duration)
+    def close(concepts: tuple[str, ...], duration: bool, tol: float) -> Any:
+        def pick(facts: list[dict[str, Any]]) -> float | None:
+            for c in concepts:
+                v = _value(facts, c, fy, cur, duration=duration)
+                if v is not None:
+                    return v
+            return None
+
+        a = pick(main)
 
         def ok(fid: str) -> bool | None:
-            b = _value(tagged[fid], concept, fy, cur, duration=duration)
+            b = pick(tagged[fid])
             if a is None or b is None or a <= 0 or b <= 0:
                 return None
             if tol < 1:
@@ -490,8 +506,8 @@ def native_and_tagged(
 
         return ok
 
-    by_assets = close("assets", False, SAME_REPORT if strict else SCOPE_RATIO)
-    by_revenue = close("revenue", True, SAME_REPORT)
+    by_assets = close(("assets",), False, SAME_REPORT if strict else SCOPE_RATIO)
+    by_revenue = close(("revenue", "revenue_contracts"), True, SAME_REPORT)
     scoped = {}
     for k, v in tagged.items():
         same = by_assets(k)
@@ -640,7 +656,7 @@ def fundamentals_as_of(root: Path, as_of: datetime) -> pl.DataFrame:
         facts = pl.concat([pl.read_parquet(p) for p in parts], how="diagonal_relaxed")
         frames.append(
             facts.filter(pl.col("known_at") <= ts)
-            .join(leis.select("lei", "isin"), on="lei", how="inner")
+            .join(leis.select("lei", "isin").unique(), on="lei", how="inner")
             .with_columns(pl.lit(None, dtype=pl.String).alias("form"))
         )
     native = gpw_importer.native_facts(root, as_of)

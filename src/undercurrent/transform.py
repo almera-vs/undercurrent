@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -87,11 +87,19 @@ def write_calendar(work: Path, until: date | None = None) -> Path:
     return out
 
 
+def _parse_as_of(as_of: str | None) -> datetime | None:
+    if not as_of:
+        return None
+    dt = datetime.fromisoformat(as_of)
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
 def build(data_dir: Path, work: Path, *, as_of: str | None = None, dbt: bool = True) -> None:
     """Rebuild silver from bronze, then run dbt (unless ``dbt=False``)."""
-    parse.build_silver_reports(data_dir, work)
-    resolve.resolve_reports(data_dir, work)
-    esef.write_silver(data_dir, work)
+    cut = _parse_as_of(as_of)
+    parse.build_silver_reports(data_dir, work, as_of=cut)
+    resolve.resolve_reports(data_dir, work, as_of=cut)
+    esef.write_silver(data_dir, work, as_of=cut)
     write_calendar(work)
     if dbt:
         run_dbt(data_dir, work, as_of=as_of)

@@ -115,7 +115,7 @@ class Grid:
     cal: list[date]
     seg: npt.NDArray[np.int64]
     isins: list[str]
-    market: list[str]
+    market: npt.NDArray[np.object_]  # stocks × sessions: point-in-time market per session
     has_row: npt.NDArray[np.bool_]
     ret: FloatArray
     close: FloatArray
@@ -149,7 +149,7 @@ def build_grid(inputs: StateInputs) -> Grid:
     log_c = np.full(shape, np.nan)
     eta = np.full(shape, np.nan)
     ca = np.zeros(shape, dtype=bool)
-    market = ["" for _ in isins]
+    market = np.full(shape, "", dtype=object)
     rows = pos_rows = np.array([pos[s] for s in p["isin"].to_list()], dtype=np.int64)
     cols = np.array([idx[d] for d in p["trade_date"].to_list()], dtype=np.int64)
     has_row[rows, cols] = True
@@ -171,7 +171,7 @@ def build_grid(inputs: StateInputs) -> Grid:
     value[rows, cols] = np.where(np.isfinite(v), v, 0.0)
     traded[rows, cols] = np.isfinite(vo) & (vo > 0)
     with np.errstate(invalid="ignore", divide="ignore"):
-        ok = (cl > 0) & (hi > 0) & (lo > 0)
+        ok = (cl > 0) & (hi > 0) & (lo > 0) & (hi >= lo)
         log_c[rows, cols] = np.where(ok, np.log(np.where(ok, cl, 1.0)), np.nan)
         eta[rows, cols] = np.where(
             ok, (np.log(np.where(ok, hi, 1.0)) + np.log(np.where(ok, lo, 1.0))) / 2, np.nan
@@ -179,15 +179,18 @@ def build_grid(inputs: StateInputs) -> Grid:
     ca[rows, cols] = p["ca"].to_numpy().astype(bool)
     rv = np.full(shape, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
-        good = (op > 0) & (hi > 0) & (lo > 0) & (cl > 0) & (vo > 0)
+        good = (op > 0) & (hi > 0) & (lo > 0) & (cl > 0) & (vo > 0) & (hi >= lo)
 
         def lg(x: FloatArray) -> FloatArray:
             return np.asarray(np.log(np.where(good, x, 1.0)), dtype=np.float64)
 
         day_rv = vol.range_variance(lg(op), lg(hi), lg(lo), lg(cl), r)
     rv[rows, cols] = np.where(good, day_rv, np.nan)
-    for i, m in zip(pos_rows, p["market"].to_list(), strict=True):
-        market[i] = m or market[i]
+    market[pos_rows, cols] = [m or "" for m in p["market"].to_list()]
+    # forward-fill only: never carry a later GPW graduation backward onto earlier NC sessions
+    for t in range(1, t_n):
+        empty = market[:, t] == ""
+        market[empty, t] = market[empty, t - 1]
     started = np.maximum.accumulate(has_row, axis=1)
     turnover = np.where(started, value, np.nan)
     known = dict(zip(inputs.sessions["trade_date"], inputs.sessions["known_at"], strict=True))
@@ -287,10 +290,18 @@ def spreads(g: Grid) -> tuple[FloatArray, npt.NDArray[np.int64]]:
 
 
 def costs(
-    sigma: FloatArray, med_tv: FloatArray, spread: FloatArray, market: list[str]
+    sigma: FloatArray,
+    med_tv: FloatArray,
+    spread: FloatArray,
+    market: list[str] | npt.NDArray[np.object_],
 ) -> tuple[FloatArray, FloatArray, npt.NDArray[np.object_]]:
     """Round-trip cost of a ``TICKET`` order, and the spread it used with its source."""
-    fallback = np.array([MARKET_SPREAD.get(m, MARKET_SPREAD["NC"]) for m in market])[:, None]
+    if isinstance(market, np.ndarray) and market.ndim == 2:
+        fallback = np.where(market == "GPW", MARKET_SPREAD["GPW"], MARKET_SPREAD["NC"])
+    else:
+        fallback = np.array([MARKET_SPREAD.get(str(m), MARKET_SPREAD["NC"]) for m in market])[
+            :, None
+        ]
     own = np.isfinite(spread)
     used = np.where(own, spread, fallback)
     source = np.where(own, "stock", "market").astype(object)
@@ -378,7 +389,7 @@ def to_frame(s: State) -> pl.DataFrame:
         {
             "isin": [g.isins[i] for i in rows],
             "trade_date": [g.cal[j] for j in cols],
-            "market": [g.market[i] for i in rows],
+            "market": g.market[rows, cols].tolist(),
             "known_at": [g.known_at[j] for j in cols],
             "sigma": f(sigma),
             "sigma_20": f(sigma_20),

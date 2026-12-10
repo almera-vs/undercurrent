@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -358,14 +358,27 @@ def apply_forms(row: dict[str, Any], form_rows: list[dict[str, Any]], isin: str 
     row["insider_form_url"] = form_rows[0]["page_url"]
 
 
-def build_silver_reports(root: Path, work: Path) -> pl.DataFrame | None:
+def build_silver_reports(
+    root: Path, work: Path, *, as_of: datetime | None = None
+) -> pl.DataFrame | None:
     """Rebuild ``{work}/silver/report_fields.parquet`` from all bronze reports (deterministic)."""
     bronze = lake.read_table(root, "bronze", "reports")
     if bronze is None:
         return None
+    ts = (
+        pl.lit(as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)).cast(
+            pl.Datetime("us", "UTC")
+        )
+        if as_of is not None
+        else None
+    )
+    if ts is not None and "known_at" in bronze.columns:
+        bronze = bronze.filter(pl.col("known_at").cast(pl.Datetime("us", "UTC")) <= ts)
     bronze = bronze.sort(["report_id", "ingested_at"]).unique("report_id", keep="last")
     rows = [parse_report_row(r) for r in bronze.iter_rows(named=True)]
     forms_df = lake.read_table(root, "bronze", "insider_forms")
+    if forms_df is not None and ts is not None and "known_at" in forms_df.columns:
+        forms_df = forms_df.filter(pl.col("known_at").cast(pl.Datetime("us", "UTC")) <= ts)
     if forms_df is not None and forms_df.height:
         by_report: dict[str, list[dict[str, Any]]] = {}
         for fr in forms_df.sort("report_id", "pdf_index", "txn_index").iter_rows(named=True):

@@ -153,26 +153,31 @@ def lake_size_bytes(root: Path) -> int:
 def compact_month(root: Path, layer: str, table: str, month: date) -> Path | None:
     """Merge all daily partitions of ``month`` into ``month=YYYY-MM/part-0.parquet``.
 
-    Daily files are deleted afterwards. A month that is already compacted is left alone,
-    so the workflow is idempotent. Returns the monthly file, or None if nothing to do.
+    Daily files are deleted afterwards. If a monthly file already exists and new daily
+    partitions arrived afterwards, they are merged into the monthly file atomically.
+    Returns the monthly file, or None if there are no daily partitions to compact.
     """
     base = root / layer / table
     dirs = sorted(base.glob(f"date={month:%Y-%m}-*"))
     out = month_file(root, layer, table, month)
-    if not dirs or out.exists():
+    if not dirs:
         return None
-    frames = []
+    frames = [pl.read_parquet(out)] if out.exists() else []
     for d in dirs:
         day = date.fromisoformat(d.name.removeprefix("date="))
         parts = sorted(d.glob("part-*.parquet"), key=lambda p: int(p.stem.split("-")[1]))
         for p in parts:
             frames.append(pl.read_parquet(p).with_columns(pl.lit(day).alias(PARTITION_COL)))
+    if not frames:
+        return None
     df = pl.concat(frames, how="diagonal_relaxed")
-    write_frame(df, out)
-    check = pl.read_parquet(out)
+    tmp = out.with_suffix(".parquet.tmp")
+    write_frame(df, tmp)
+    check = pl.read_parquet(tmp)
     if check.height != df.height:
-        out.unlink()
+        tmp.unlink()
         raise RuntimeError(f"compaction of {base} {month:%Y-%m} lost rows")
+    tmp.replace(out)
     for d in dirs:
         for p in d.glob("*.parquet"):
             p.unlink()

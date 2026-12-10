@@ -27,7 +27,7 @@ import polars as pl
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
 
-from undercurrent import i18n, lake, logos, pages, reactions, sectors, terms, xtb
+from undercurrent import gpw_calendar, i18n, lake, logos, pages, reactions, sectors, terms, xtb
 
 log = logging.getLogger(__name__)
 WARSAW = ZoneInfo("Europe/Warsaw")
@@ -422,12 +422,12 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
         **{v: sum(1 for r in stat20.values() if r["verdict"] == v) for v in VERDICT_ORDER},
     }
 
-    # calendar for entry markers: known sessions plus the coming weekdays
+    # calendar for entry markers: known sessions plus the coming GPW trading sessions
     cal = sorted(session_days)
     nxt = cal[-1] if cal else day - timedelta(days=1)
     while len(cal) < len(session_days) + 10:
         nxt += timedelta(days=1)
-        if nxt.weekday() < 5:
+        if gpw_calendar.is_session(nxt):
             cal.append(nxt)
 
     def day0_for(known_at: datetime) -> date | None:
@@ -794,13 +794,28 @@ PICK_REPORT_DAYS = 90  # the pick page lists the company's reports of this many 
 
 
 def _series(work: Path, isin: str, day: date, sessions: int) -> dict[str, Any]:
-    """The stock's and WIG's daily returns over its last ``sessions`` sessions up to ``day``."""
+    """The stock's and WIG's daily returns over its last ``sessions`` sessions up to ``day``.
+
+    Restricted to the current calendar segment (never spans a lake hole) and bridges
+    single-stock non-trading days via ``adj_close`` instead of booking them as 0 %.
+    """
+    from undercurrent import study
     from undercurrent.transform import duckdb_path
 
     con = duckdb.connect(str(duckdb_path(work)))
     try:
+        ap_cols = {
+            r[0]
+            for r in con.execute(
+                "select column_name from information_schema.columns "
+                "where table_name = 'adjusted_prices'"
+            ).fetchall()
+        }
+        acl_expr = "a.adj_close" if "adj_close" in ap_cols else "null::double as adj_close"
+        q_expr = "coalesce(a.quarantined, false)" if "quarantined" in ap_cols else "false"
         rows = con.execute(
-            "select b.trade_date, a.adj_ret, b.wig_ret from benchmark_returns b "
+            f"select b.trade_date, a.adj_ret, b.wig_ret, {acl_expr}, {q_expr} "
+            "from benchmark_returns b "
             "left join adjusted_prices a on a.trade_date = b.trade_date and a.isin = ? "
             "where b.trade_date <= ? and b.wig_ret is not null order by b.trade_date",
             [isin, day],
@@ -812,8 +827,28 @@ def _series(work: Path, isin: str, day: date, sessions: int) -> dict[str, Any]:
         ).fetchone()
     finally:
         con.close()
+    if rows:
+        all_dates = [r[0] for r in rows]
+        seg = study.calendar_segments(all_dates)
+        cur_seg = int(seg[-1])
+        rows = [r for r, s in zip(rows, seg, strict=True) if int(s) == cur_seg]
     dates = [r[0] for r in rows]
-    stock = [0.0 if r[1] is None else float(r[1]) for r in rows]
+    stock: list[float] = []
+    prev_acl: float | None = None
+    for _, ret, _, acl, quar in rows:
+        acl_f = (
+            float(acl) if acl is not None and math.isfinite(float(acl)) and float(acl) > 0 else None
+        )
+        if quar:
+            stock.append(0.0)
+        elif ret is not None and math.isfinite(float(ret)):
+            stock.append(float(ret))
+        elif acl_f is not None and prev_acl is not None and prev_acl > 0:
+            stock.append(acl_f / prev_acl - 1.0)
+        else:
+            stock.append(0.0)
+        if acl_f is not None:
+            prev_acl = acl_f
     wig = [float(r[2]) for r in rows]
     return {
         "dates": dates[-sessions:],
@@ -828,23 +863,58 @@ def _series(work: Path, isin: str, day: date, sessions: int) -> dict[str, Any]:
 
 def _spark_series(work: Path, isins: list[str], day: date, sessions: int) -> dict[str, list[float]]:
     """Each stock's compounded return over its last ``sessions`` sessions, for sparklines."""
+    from undercurrent import study
     from undercurrent.transform import duckdb_path
 
     if not isins:
         return {}
     con = duckdb.connect(str(duckdb_path(work)))
     try:
+        ap_cols = {
+            r[0]
+            for r in con.execute(
+                "select column_name from information_schema.columns "
+                "where table_name = 'adjusted_prices'"
+            ).fetchall()
+        }
+        acl_expr = "adj_close" if "adj_close" in ap_cols else "null::double as adj_close"
+        q_expr = "coalesce(quarantined, false)" if "quarantined" in ap_cols else "false"
         rows = con.execute(
-            "select isin, trade_date, adj_ret from adjusted_prices where list_contains(?, isin) "
-            "and trade_date <= ? order by isin, trade_date",
+            f"select isin, trade_date, adj_ret, {acl_expr}, {q_expr} from adjusted_prices "
+            "where list_contains(?, isin) and trade_date <= ? order by isin, trade_date",
             [isins, day],
         ).fetchall()
     finally:
         con.close()
-    by: dict[str, list[float]] = {}
-    for isin, _, r in rows:
-        by.setdefault(isin, []).append(0.0 if r is None else float(r))
-    return {k: _cum(v[-sessions:]) for k, v in by.items()}
+    grouped: dict[str, list[tuple[date, Any, Any, bool]]] = {}
+    for isin, d, r, acl, quar in rows:
+        grouped.setdefault(isin, []).append((d, r, acl, bool(quar)))
+    out: dict[str, list[float]] = {}
+    for k, items in grouped.items():
+        seg = study.calendar_segments([it[0] for it in items])
+        cur = int(seg[-1])
+        rets: list[float] = []
+        prev_acl: float | None = None
+        for (_, r, acl, quar), s in zip(items, seg, strict=True):
+            if int(s) != cur:
+                continue
+            acl_f = (
+                float(acl)
+                if acl is not None and math.isfinite(float(acl)) and float(acl) > 0
+                else None
+            )
+            if quar:
+                rets.append(0.0)
+            elif r is not None and math.isfinite(float(r)):
+                rets.append(float(r))
+            elif acl_f is not None and prev_acl is not None and prev_acl > 0:
+                rets.append(acl_f / prev_acl - 1.0)
+            else:
+                rets.append(0.0)
+            if acl_f is not None:
+                prev_acl = acl_f
+        out[k] = _cum(rets[-sessions:])
+    return out
 
 
 def _cum(rets: list[float]) -> list[float]:
@@ -911,6 +981,7 @@ def _pick_context(
         "wig": max(0.0, 1.0 - invested),
         "max_names": basket.N,
         "keep": basket.KEEP,
+        "max_per_sector": basket.MAX_PER_SECTOR,
         "live_total": float((1 + blive).product() - 1)
         if blive is not None and blive.len()
         else None,
@@ -919,7 +990,7 @@ def _pick_context(
     bpath_bt = gold / "pick_basket_backtest.parquet"
     bbt = pl.read_parquet(bpath_bt) if bpath_bt.exists() else pl.DataFrame()
     by_day = dict(zip(bbt["day"], bbt["net"], strict=True)) if bbt.height else {}
-    bt_basket = [by_day.get(d, 0.0) for d in bt["day"].to_list()] if bt.height else []
+    bt_basket = [by_day.get(d, math.nan) for d in bt["day"].to_list()] if bt.height else []
     if bt.height:
         dates = bt["day"].to_list()
         ctx["backtest_chart"] = {
@@ -980,16 +1051,25 @@ def _pick_context(
             ((f, pick_row[f"c_{f}"], pick_row[f"f_{f}"]) for f in features),
             key=lambda t: -abs(t[1]),
         )
-        weights = {m["feature"]: m["weight"] for m in model}
-        from scipy.stats import norm
+
+        def _empirical_above(feat: str, val: Any) -> int | None:
+            if val is None or not math.isfinite(float(val)):
+                return None
+            col_name = f"f_{feat}"
+            if col_name not in scores.columns:
+                return None
+            vals = scores[col_name].drop_nulls().drop_nans().to_numpy()
+            if len(vals) < 2:
+                return None
+            return round(float((vals < float(val)).mean()) * 100)
 
         ctx["pick"]["why"] = [
             {
                 "feature": f,
                 "contribution": c,
                 "value": v,
-                # share of liquid stocks with a lower value (the feature is a rank-normal score)
-                "above": round(float(norm.cdf(c / weights[f])) * 100) if weights.get(f) else None,
+                # exact share of liquid stocks strictly below this value (handles tied zeros)
+                "above": _empirical_above(f, v),
             }
             for f, c, v in contrib[:6]
             if c

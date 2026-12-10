@@ -227,6 +227,19 @@ def _qname(name: str, nsmap: dict[str | None, str]) -> str:
     return f"ifrs-full:{local}" if "/ifrs-full" in uri else name
 
 
+def _measure(text: str, nsmap: dict[str | None, str]) -> str:
+    """Canonical unit measure (``iso4217:PLN`` / ``xbrli:shares``) whatever prefix is bound."""
+    prefix, sep, local = text.strip().rpartition(":")
+    if not sep:
+        return text.strip()
+    uri = nsmap.get(prefix or None, "")
+    if "iso4217" in uri:
+        return f"iso4217:{local}"
+    if uri == XBRLI:
+        return f"xbrli:{local}"
+    return f"{prefix}:{local}"
+
+
 def facts_from_ixbrl(
     doc: bytes, filing_id: str, known_at: datetime
 ) -> tuple[str | None, pl.DataFrame]:
@@ -263,12 +276,13 @@ def facts_from_ixbrl(
             continue
     units: dict[str, str] = {}
     for u in root.iter(f"{{{XBRLI}}}unit"):
-        measures = [m.text.strip() for m in u.iter(f"{{{XBRLI}}}measure") if m.text]
+        measures = [_measure(m.text, m.nsmap) for m in u.iter(f"{{{XBRLI}}}measure") if m.text]
         if len(measures) == 1:
             units[u.get("id", "")] = measures[0]
         elif len(measures) == 2:  # a ratio: currency per share
             units[u.get("id", "")] = f"{measures[0]}/{measures[1]}"
     rows: dict[str, dict[str, Any]] = {}
+    best_prec: dict[str, float] = {}
     for el in root.iter(f"{{{IX}}}nonFraction"):
         concept = esef.CONCEPTS.get(_qname(el.get("name", ""), el.nsmap))
         period = contexts.get(el.get("contextRef", ""))
@@ -291,9 +305,16 @@ def facts_from_ixbrl(
             value = -value
         start, end = period
         key = f"{filing_id}:{concept}:{start}:{end}:{unit}"
-        if key in rows:
+        dec = el.get("decimals", "").strip()
+        dec_int = int(dec) if re.fullmatch(r"-?\d+", dec) else None
+        prec = (
+            math.inf
+            if dec.upper() == "INF"
+            else (float(dec_int) if dec_int is not None else -math.inf)
+        )
+        if key in rows and prec <= best_prec[key]:
             continue
-        dec = el.get("decimals", "")
+        best_prec[key] = prec
         rows[key] = {
             "fact_key": key,
             "filing_id": filing_id,
@@ -304,12 +325,26 @@ def facts_from_ixbrl(
             "period_end": end,
             "value": value,
             "unit": unit.removeprefix("iso4217:"),
-            "decimals": int(dec) if re.fullmatch(r"-?\d+", dec) else None,
+            "decimals": dec_int,
             "known_at": known_at,
         }
     df = pl.DataFrame(list(rows.values()), schema=esef.FACT_SCHEMA)
     if df.height:
-        fy = df["period_end"].max()
+        bs_ends = df.filter(
+            pl.col("period_start").is_null()
+            & pl.col("concept").is_in(["assets", "equity", "liabilities"])
+        )["period_end"]
+        dur_ends = df.filter(
+            pl.col("period_start").is_not_null()
+            & (pl.col("period_end") - pl.col("period_start"))
+            .dt.total_days()
+            .is_between(esef._YEAR_DAYS[0], esef._YEAR_DAYS[1])
+        )["period_end"]
+        fy = (
+            bs_ends.max()
+            if bs_ends.len()
+            else (dur_ends.max() if dur_ends.len() else df["period_end"].max())
+        )
         df = df.with_columns(
             pl.lit(fy).cast(pl.Date).alias("fiscal_period_end"), pl.lit(lei).alias("lei")
         )
@@ -332,18 +367,15 @@ def report_from_package(data: bytes) -> bytes | None:
 
 def listed_gpw(data_dir: Path, days: int = 14) -> list[Company]:
     """Main-market stocks with a price in the last ``days`` days, with their short names."""
-    base = data_dir / "bronze" / "prices_gpw"
-    parts = sorted(p for p in base.glob("date=*") if p.is_dir())
-    if not parts:
+    df = lake.read_table(data_dir, "bronze", "prices_gpw")
+    if df is None or not df.height:
         return []
-    last = date.fromisoformat(parts[-1].name[5:])
-    frames = [
-        pl.read_parquet(f)
-        for p in parts
-        if date.fromisoformat(p.name[5:]) >= last - timedelta(days=days)
-        for f in p.glob("*.parquet")
-    ]
-    df = pl.concat(frames, how="diagonal_relaxed").filter(pl.col("isin").is_not_null())
+    last = df["trade_date"].max()
+    if not isinstance(last, date):
+        return []
+    df = df.filter(
+        pl.col("isin").is_not_null() & (pl.col("trade_date") >= last - timedelta(days=days))
+    )
     rows = df.sort("trade_date").group_by("isin", maintain_order=True).last()
     return sorted(
         (Company(r["isin"], r["name"]) for r in rows.iter_rows(named=True) if r["name"]),
@@ -482,10 +514,11 @@ def ingest(
         lake.write_state(root, COMPANY_STATE, df if checked is None else pl.concat([checked, df]))
     if new_leis:
         df = pl.DataFrame(new_leis)
+        merged_leis = df if leis_df is None else pl.concat([leis_df, df], how="diagonal_relaxed")
         lake.write_state(
             root,
             esef.LEI_STATE,
-            df if leis_df is None else pl.concat([leis_df, df], how="diagonal_relaxed"),
+            merged_leis.unique(["lei", "isin"], keep="last"),
         )
     ok = sum(1 for p in new_pages if p["status"] == "ok")
     log.info(

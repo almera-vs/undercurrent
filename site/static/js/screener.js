@@ -6,19 +6,19 @@
   'use strict';
   var C = root.UCChart;
 
-  // column: key, kind (pct | num | int | text | sigma), group
+  // column: key, kind (pct | upct | num | int | text | sigma | money | rank), group
   var COLUMNS = [
     ['ticker', 'text', 'base'], ['close', 'num', 'base'], ['ret', 'pct', 'base'],
     ['x5', 'pct', 'trend'], ['x20', 'pct', 'trend'], ['x60', 'pct', 'trend'], ['x250', 'pct', 'trend'],
     ['rsi', 'int', 'tech'], ['d50', 'pct', 'tech'], ['d200', 'pct', 'tech'], ['dhi', 'pct', 'tech'],
-    ['atr', 'pct', 'tech'], ['rvol', 'num', 'tech'], ['adx', 'int', 'tech'],
-    ['s20', 'pct', 'risk'], ['beta', 'num', 'risk'], ['z', 'sigma', 'risk'],
-    ['var95', 'pct', 'risk'], ['es975', 'pct', 'risk'], ['dd', 'pct', 'risk'],
-    ['vol_pct', 'pct', 'risk'],
-    ['turnover', 'money', 'liq'], ['cost', 'pct', 'liq'],
+    ['atr', 'upct', 'tech'], ['rvol', 'num', 'tech'], ['adx', 'int', 'tech'],
+    ['s20', 'upct', 'risk'], ['beta', 'num', 'risk'], ['z', 'sigma', 'risk'],
+    ['var95', 'upct', 'risk'], ['es975', 'upct', 'risk'], ['dd', 'pct', 'risk'],
+    ['vol_pct', 'upct', 'risk'],
+    ['turnover', 'money', 'liq'], ['cost', 'upct', 'liq'],
     ['fc', 'pct', 'model'], ['fc_rank', 'int', 'model'], ['insider_net', 'money', 'model'],
     ['ey', 'pct', 'fund'], ['prof', 'pct', 'fund'], ['ag', 'pct', 'fund'], ['acc', 'pct', 'fund'],
-    ['mcap', 'money', 'value'], ['pe', 'num', 'value'], ['pbv', 'num', 'value'], ['dy', 'pct', 'value'],
+    ['mcap', 'money', 'value'], ['pe', 'num', 'value'], ['pbv', 'num', 'value'], ['dy', 'upct', 'value'],
     ['fcfy', 'pct', 'value'], ['value', 'rank', 'value'], ['fscore', 'int', 'value'], ['altman', 'num', 'value']
   ];
 
@@ -61,6 +61,7 @@
     if (v === null || v === undefined || (typeof v === 'number' && !isFinite(v))) return ['—', ''];
     switch (kind) {
       case 'pct': return [C.pct(v), v > 0 ? 'up' : v < 0 ? 'down' : ''];
+      case 'upct': return [C.fmt(v * 100, 1) + '%', ''];
       case 'num': return [C.fmt(v, v >= 100 ? 1 : 2), ''];
       case 'rank': return [C.fmt(v * 100, 0), ''];
       case 'int': return [C.fmt(v, 0), ''];

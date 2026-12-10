@@ -489,6 +489,23 @@ def _check_scale(sheet: Sheet, shares_hint: float | None) -> None:
     money = [k for k in sheet.values if k not in PER_SHARE and k not in SHARE_COUNTS]
     if not shares_hint or shares_hint <= 0:
         return
+    # If the sheet's own (net_profit, shares, eps) are already mutually consistent and total
+    # assets are plausible, do not let today's post-split shares_hint rescale historical figures.
+    eps0 = sheet.values.get("eps_basic", (None, None))[0]
+    net0 = (sheet.values.get("net_profit_parent") or sheet.values.get("net_profit") or (None,))[0]
+    sh0 = (
+        sheet.values.get("shares_weighted") or sheet.values.get("shares_outstanding") or (None,)
+    )[0]
+    assets0 = sheet.values.get("assets", (None, None))[0]
+    if (
+        eps0
+        and net0
+        and sh0
+        and abs(eps0) >= 0.01
+        and 0.5 <= (net0 / sh0) / eps0 <= 2.0
+        and (assets0 is None or assets0 >= MIN_ASSETS)
+    ):
+        return
     for k in counts:
         n = sheet.values[k][0]
         if not n:
@@ -712,12 +729,14 @@ def lake_candidates(root: Path, since: date = SINCE) -> list[Candidate]:
     A periodic report has no running number ("/2025"); whatever the listing called it.
     """
     base = root / "bronze" / "reports"
-    parts = [
-        f
-        for p in sorted(base.glob("date=*"))
-        if p.is_dir() and date.fromisoformat(p.name[5:]) >= since
-        for f in p.glob("*.parquet")
-    ]
+    since_month = since.replace(day=1)
+    parts: list[Path] = []
+    for p in sorted(base.glob("date=*")):
+        if p.is_dir() and date.fromisoformat(p.name[5:]) >= since:
+            parts.extend(sorted(p.glob("*.parquet")))
+    for p in sorted(base.glob("month=*")):
+        if p.is_dir() and date.fromisoformat(p.name[6:] + "-01") >= since_month:
+            parts.extend(sorted(p.glob("*.parquet")))
     if not parts:
         return []
     df = (
@@ -733,6 +752,7 @@ def lake_candidates(root: Path, since: date = SINCE) -> list[Candidate]:
         .filter(
             (pl.col("site") == "gpw")
             & pl.col("isin").is_not_null()
+            & (pl.col("published_at").dt.date() >= since)
             & pl.col("report_number").str.contains(r"^\s*/")
         )
         .unique("geru_id")
@@ -787,19 +807,18 @@ def share_hints(root: Path) -> dict[str, float]:
     Only the order of magnitude is used (``_check_scale``), so the latest count serves for
     reports of earlier years too.
     """
-    base = root / "bronze" / indicators.TABLE
-    parts = sorted(p for p in base.glob("date=*") if p.is_dir())
-    for part in reversed(parts):
-        files = list(part.glob("*.parquet"))
-        if not files:
-            continue
-        df = pl.concat([pl.read_parquet(f, columns=["isin", "shares"]) for f in files])
-        return {
-            r["isin"]: float(r["shares"])
-            for r in df.drop_nulls().iter_rows(named=True)
-            if r["shares"] > 0
-        }
-    return {}
+    df = lake.read_table(root, "bronze", indicators.TABLE)
+    if df is None or not df.height or "isin" not in df.columns or "shares" not in df.columns:
+        return {}
+    if "trade_date" in df.columns:
+        df = df.sort("trade_date").group_by("isin", maintain_order=True).last()
+    else:
+        df = df.unique("isin", keep="last")
+    return {
+        r["isin"]: float(r["shares"])
+        for r in df.select("isin", "shares").drop_nulls().iter_rows(named=True)
+        if r["shares"] > 0
+    }
 
 
 def _annual_gaps(state: pl.DataFrame | None, isins: Iterable[str], today: date) -> list[str]:

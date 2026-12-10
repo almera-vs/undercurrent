@@ -364,8 +364,24 @@ def summarise(forms: list[Form], isin: str | None) -> dict[str, Any]:
         side = None
     main = [t for t in txs if t.side == side] if side in ("buy", "sell") else txs
     vol = sum(t.volume or 0 for t in main) or None
-    value = sum((t.volume or 0) * (t.price or 0) for t in main) or None
-    price = value / vol if value and vol else None
+    priced = [t for t in main if t.volume and t.price is not None]
+    if priced:
+        by_ccy: dict[str, list[Transaction]] = {}
+        for t in priced:
+            by_ccy.setdefault((t.currency or "PLN").upper(), []).append(t)
+        if "PLN" in by_ccy:
+            ccy_txs = by_ccy["PLN"]
+        else:
+            ccy_txs = max(
+                by_ccy.values(),
+                key=lambda group: sum(t.volume or 0 for t in group),
+            )
+        priced_vol = sum(t.volume or 0 for t in ccy_txs)
+        value = sum((t.volume or 0) * (t.price or 0) for t in ccy_txs) or None
+        price = value / priced_vol if value and priced_vol else None
+    else:
+        value = None
+        price = None
     dates = [t.trade_date for t in main if t.trade_date]
     venues = [t.venue for t in main if t.venue]
     return {

@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import polars as pl
@@ -55,11 +56,21 @@ def load_overrides(path: Path = OVERRIDES) -> dict[str, str]:
         }
 
 
-def instruments(root: Path) -> pl.DataFrame:
+def _cut_known(df: pl.DataFrame, as_of: datetime | None) -> pl.DataFrame:
+    if as_of is None or "known_at" not in df.columns:
+        return df
+    ts = pl.lit(as_of.astimezone(UTC) if as_of.tzinfo else as_of.replace(tzinfo=UTC)).cast(
+        pl.Datetime("us", "UTC")
+    )
+    return df.filter(pl.col("known_at").cast(pl.Datetime("us", "UTC")) <= ts)
+
+
+def instruments(root: Path, *, as_of: datetime | None = None) -> pl.DataFrame:
     """Universe of instruments seen in price files: isin, market, short name, ticker."""
     frames = []
     gpw = lake.read_table(root, "bronze", "prices_gpw")
     if gpw is not None:
+        gpw = _cut_known(gpw, as_of)
         frames.append(
             gpw.select(
                 "isin",
@@ -71,6 +82,7 @@ def instruments(root: Path) -> pl.DataFrame:
         )
     nc = lake.read_table(root, "bronze", "prices_nc")
     if nc is not None:
+        nc = _cut_known(nc, as_of)
         frames.append(
             nc.select(
                 "isin",
@@ -92,7 +104,7 @@ def instruments(root: Path) -> pl.DataFrame:
     return (
         pl.concat(frames)
         .drop_nulls("isin")
-        .sort("trade_date")
+        .sort(["isin", "trade_date", "market"], descending=[False, False, True])
         .unique("isin", keep="last")
         .drop("trade_date")
         .sort("isin")
@@ -100,18 +112,25 @@ def instruments(root: Path) -> pl.DataFrame:
 
 
 def resolve_reports(
-    root: Path, work: Path, overrides_path: Path = OVERRIDES
+    root: Path,
+    work: Path,
+    overrides_path: Path = OVERRIDES,
+    *,
+    as_of: datetime | None = None,
 ) -> pl.DataFrame | None:
     """Write ``silver/report_instrument`` (and ``silver/resolve_review``); return the former."""
     reports = lake.read_table(root, "bronze", "reports")
     if reports is None:
         return None
+    reports = _cut_known(reports, as_of)
+    sort_cols = ["report_id", "ingested_at"] if "ingested_at" in reports.columns else ["report_id"]
     issuers = (
-        reports.select("report_id", "issuer_name", "isin")
+        reports.sort(sort_cols)
+        .select("report_id", "issuer_name", "isin")
         .unique("report_id", keep="last")
         .sort("report_id")
     )
-    uni = instruments(root)
+    uni = instruments(root, as_of=as_of)
     known_isins = set(uni["isin"].to_list())
     overrides = load_overrides(overrides_path)
 

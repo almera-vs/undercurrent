@@ -207,8 +207,9 @@
         priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
       chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
       vol.setData(gapped(d.times.map(function (tm, i) {
+        var prev = i && d.seg[i] === d.seg[i - 1] ? d.c[i - 1] : d.o[i];
         return { time: tm, value: isFinite(d.tv[i]) ? d.tv[i] * 1000 : 0,
-                 color: (d.c[i] >= (i ? d.c[i - 1] : d.c[i]) ? t.up : t.down) + '55' }; }), d.seg));
+                 color: (d.c[i] >= prev ? t.up : t.down) + '55' }; }), d.seg));
 
       var thin = { lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
       function overlay(values, color, extra) {
@@ -223,10 +224,12 @@
         overlay(bb[0], t.text, { lineStyle: 2 }); overlay(bb[2], t.text, { lineStyle: 2 });
       }
       if (state.overlays.band) {
-        // the ±1σ range the market state forecast 20 sessions earlier, for this session's close
-        var lo = [], hi = [];
+        // the ±1σ range the market state forecast 20 calendar sessions earlier, for this close
+        var lo = [], hi = [], byPos = {};
+        for (var k = 0; k < d.n; k++) byPos[d.pos[k]] = k;
         for (var i = 0; i < d.n; i++) {
-          var j = i - 20, ok = j >= 0 && d.seg[j] === d.seg[i] && isFinite(d.s20[j]);
+          var j = byPos[d.pos[i] - 20];
+          var ok = j !== undefined && d.seg[j] === d.seg[i] && isFinite(d.s20[j]);
           lo.push(ok ? d.c[j] * Math.exp(-d.s20[j]) : NaN);
           hi.push(ok ? d.c[j] * Math.exp(d.s20[j]) : NaN);
         }
@@ -302,7 +305,7 @@
       d.times.forEach(function (tm, i) { byTime[tm] = i; });
       function showLegend(i) {
         if (i === undefined || i < 0) i = d.n - 1;
-        var prev = i > 0 ? d.c[i - 1] : NaN;
+        var prev = i > 0 && d.seg[i] === d.seg[i - 1] ? d.c[i - 1] : NaN;
         var evHere = d.ev.filter(function (e) { return e[0] === i; });
         legend.innerHTML =
           '<span class="mono">' + d.times[i] + '</span>' +
@@ -310,7 +313,7 @@
           ' <span>H <b class="mono">' + fmt(d.h[i], 2) + '</b></span>' +
           ' <span>L <b class="mono">' + fmt(d.l[i], 2) + '</b></span>' +
           ' <span>C <b class="mono">' + fmt(d.c[i], 2) + '</b></span>' +
-          ' <b class="mono ' + (d.c[i] >= prev ? 'up' : 'down') + '">' + pct(d.c[i] / prev - 1, 2) + '</b>' +
+          ' <b class="mono ' + (isFinite(prev) ? (d.c[i] >= prev ? 'up' : 'down') : '') + '">' + pct(d.c[i] / prev - 1, 2) + '</b>' +
           ' <span>' + (labels.turnover || 'Turnover') + ' <b class="mono">' + fmt(d.tv[i], 0) + ' k</b></span>' +
           (isFinite(d.z[i]) ? ' <span>' + (labels.surprise || 'Surprise') + ' <b class="mono">' + fmt(d.z[i], 1) + 'σ</b></span>' : '') +
           (evHere.length ? '<span class="legend-ev">' + evHere.map(function (e) {

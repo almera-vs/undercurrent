@@ -255,7 +255,7 @@ def run_day(
         if run_transform:
             from undercurrent import study, transform
 
-            transform.build(data_dir, work_dir)
+            transform.build(data_dir, work_dir, as_of=study.as_of_for(day).isoformat())
             stats_path = study.run_study(transform.duckdb_path(work_dir), work_dir, day)
             snapshot_gold(data_dir, stats_path, day)
             _run_setups(work_dir, transform.duckdb_path(work_dir), day, data_dir)
@@ -264,7 +264,7 @@ def run_day(
                 _run_news(work_dir, data_dir, day, res)
             _run_reactions(work_dir, transform.duckdb_path(work_dir), day)
             _run_calendar_and_owners(work_dir, transform.duckdb_path(work_dir), day)
-            _run_pick(work_dir, data_dir, transform.duckdb_path(work_dir), day)
+            _run_pick(work_dir, data_dir, transform.duckdb_path(work_dir), day, res)
             _refresh_xtb_links(client, data_dir, transform.duckdb_path(work_dir), clock())
         res.status = "ok" if not res.problems else "degraded"
         if publish and run_transform:
@@ -442,14 +442,28 @@ def _run_calendar_and_owners(work_dir: Path, duckdb_file: Path, day: date) -> No
             log.warning("%s not computed: %s: %s", label, type(exc).__name__, exc)
 
 
-def _run_pick(work_dir: Path, data_dir: Path, duckdb_file: Path, day: date) -> None:
-    """Stock of the week (``pick.py``). Optional: a failure is only logged."""
+def _run_pick(
+    work_dir: Path,
+    data_dir: Path,
+    duckdb_file: Path,
+    day: date,
+    res: RunResult | None = None,
+) -> None:
+    """Stock of the week (``pick.py``). Optional: a failure is logged and noted.
+
+    Stale gold tables from an earlier run are removed first so a failure never publishes
+    yesterday's pick as today's.
+    """
     from undercurrent import pick
 
+    for old in (work_dir / "gold").glob("pick_*.parquet"):
+        old.unlink(missing_ok=True)
     try:
         pick.run_pick(duckdb_file, work_dir, data_dir, day)
     except Exception as exc:  # the digest must not wait on the pick
         log.warning("stock of the week not computed: %s: %s", type(exc).__name__, exc)
+        if res is not None:
+            res.notes.append(f"stock of the week not computed ({type(exc).__name__})")
 
 
 def _refresh_xtb_links(

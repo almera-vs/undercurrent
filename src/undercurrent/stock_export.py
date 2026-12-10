@@ -271,9 +271,21 @@ def _read(work: Path, day: date) -> dict[str, Any]:
             "select trade_date, after_hole from sessions where trade_date <= ? order by 1",
             params=[day],
         ).pl()
+        ap_cols = {
+            r[0]
+            for r in con.sql(
+                "select column_name from information_schema.columns "
+                "where table_name = 'adjusted_prices'"
+            ).fetchall()
+        }
+        q_expr = (
+            "coalesce(a.quarantined, false) as quarantined"
+            if "quarantined" in ap_cols
+            else "false as quarantined"
+        )
         prices = con.sql(
             "select a.isin, a.trade_date, a.market, a.ticker, a.short_name, a.close, a.adj_close, "
-            "a.adj_ret, a.volume, a.value_pln, p.open, p.high, p.low "
+            f"a.adj_ret, a.volume, a.value_pln, {q_expr}, p.open, p.high, p.low "
             "from adjusted_prices a left join prices_daily p using (isin, trade_date) "
             "where a.trade_date <= ? order by a.isin, a.trade_date",
             params=[day],
@@ -486,12 +498,25 @@ def build(
         h = g["high"].fill_null(np.nan).to_numpy().astype(np.float64)
         lo = g["low"].fill_null(np.nan).to_numpy().astype(np.float64)
         adj = c * f
-        sseg = seg[pos]
+        quar = g["quarantined"].fill_null(False).to_numpy().astype(bool)
+        breaks = np.zeros(len(pos), dtype=bool)
+        if len(pos) > 1:
+            breaks[1:] |= (seg[pos[1:]] != seg[pos[:-1]]) | (
+                (pos[1:] - pos[:-1]) > setups.MAX_STOCK_GAP
+            )
+        breaks |= quar
+        sseg = np.cumsum(breaks.astype(np.int64))
         ind = _indicators(o * f, h * f, lo * f, adj, sseg)
         ret = g["adj_ret"].fill_null(np.nan).to_numpy().astype(np.float64)
         market = g["market"][-1]
-        if market == "GPW":
-            breadth.add(pos, ret, adj, ind)
+        is_gpw = g["market"].to_numpy() == "GPW"
+        if is_gpw.any():
+            breadth.add(
+                pos[is_gpw],
+                ret[is_gpw],
+                adj[is_gpw],
+                {k: v[is_gpw] for k, v in ind.items()},
+            )
 
         ticker = g["ticker"][-1] or g["short_name"][-1]
         slug = slugify(ticker, isin, taken)
@@ -548,7 +573,7 @@ def build(
 
         kinds = sorted({e[1] for e in ev_rows})
         tv = g["value_pln"].fill_null(0.0).to_numpy().astype(np.float64)
-        rk = risk.profile(ret, cols["sigma"], adj, sseg) if listed else None
+        rk = risk.profile(ret, cols["sigma"], adj, sseg, pos=pos) if listed else None
         if rk is not None:
             tool.risk[isin] = rk
         fc = forecast.get(isin)
@@ -607,7 +632,9 @@ def build(
                 if fu is None
                 else {
                     "fiscal_year_end": fu["fiscal_year_end"].isoformat(),
-                    "earnings_yield": _r(fu["eps_pln"] / c[-1]) if fu["eps_pln"] else None,
+                    "earnings_yield": (
+                        _r(fu["eps_pln"] / c[-1]) if fu["eps_pln"] is not None else None
+                    ),
                     "profitability": _r(fu["profitability"]),
                     "asset_growth": _r(fu["asset_growth"]),
                     "accruals": _r(fu["accruals"]),
@@ -651,7 +678,7 @@ def build(
                 "insider_net": _r(insider_net) if insider_net else None,
                 "fc": _r(fc.get("expected")) if fc else None,
                 "fc_rank": fc.get("rank") if fc else None,
-                "ey": _r(fu["eps_pln"] / c[-1]) if fu and fu["eps_pln"] else None,
+                "ey": (_r(fu["eps_pln"] / c[-1]) if fu and fu["eps_pln"] is not None else None),
                 "prof": _r(fu["profitability"]) if fu else None,
                 "ag": _r(fu["asset_growth"]) if fu else None,
                 "acc": _r(fu["accruals"]) if fu else None,
@@ -666,7 +693,7 @@ def build(
         )
 
     _add_valuation(tool, val_in, src["facts"], indicators, day)
-    tool.market = _market_summary(tool, cal, idx_close, regime)
+    tool.market = _market_summary(tool, cal, idx_close, regime, seg)
     tool.market["sectors"] = sectors.rotation(
         sectors.sector_closes(src["sectors"], idx, n_cal), wig, seg
     )
@@ -723,14 +750,18 @@ def build(
 
 
 def _market_summary(
-    tool: ToolData, cal: list[date], idx_close: dict[str, FloatArray], regime: FloatArray
+    tool: ToolData,
+    cal: list[date],
+    idx_close: dict[str, FloatArray],
+    regime: FloatArray,
+    seg: npt.NDArray[np.int64],
 ) -> dict[str, Any]:
     """The market page's figures for the last session."""
     p = len(cal) - 1
 
     def back(a: FloatArray, k: int) -> float | None:
         q = p - k
-        if q < 0 or not (math.isfinite(a[p]) and math.isfinite(a[q])):
+        if q < 0 or seg[q] != seg[p] or not (math.isfinite(a[p]) and math.isfinite(a[q])):
             return None
         return float(a[p] / a[q] - 1)
 

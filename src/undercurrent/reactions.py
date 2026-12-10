@@ -204,7 +204,11 @@ def report_reactions(inp: Inputs) -> pl.DataFrame:
     )
     return (
         g.with_columns(
-            (pl.col("s") / pl.col("known").cast(pl.Float64).sqrt()).alias("z"),
+            pl.when(pl.col("known") > 0)
+            .then(pl.col("s") / pl.col("known").cast(pl.Float64).sqrt())
+            .otherwise(None)
+            .alias("z"),
+            pl.when(pl.col("known") > 0).then(pl.col("move")).otherwise(None).alias("move"),
             (pl.col("known") == pl.col("k")).alias("complete"),
         )
         .drop("s")
@@ -273,7 +277,7 @@ def kind_stats(reacts: pl.DataFrame, base: dict[int, dict[str, float]]) -> pl.Da
         x = z**2 / b
         n = len(x)
         t, p = math.nan, math.nan
-        if n >= MIN_EVENTS:
+        if n >= MIN_EVENTS and len(set(g["isin"].to_list())) >= study.MIN_CLUSTERS:
             months = [f"{d:%Y-%m}" for d in g["day0"].to_list()]
             t, p, _ = study.cluster_t(x - 1, g["isin"].to_list(), months)
             p = _one_sided(t, p)

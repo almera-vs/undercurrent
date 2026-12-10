@@ -78,6 +78,11 @@ def _initial(x: FloatArray) -> HMM:
     xs = x[ok]
     thr = np.quantile(np.abs(xs[:, 0]), CALM_SHARE)
     calm = np.abs(xs[:, 0]) <= thr
+    if not (~calm).any() or not calm.any():
+        order = np.argsort(np.abs(xs[:, 0]), kind="stable")
+        cut = max(1, min(len(xs) - 1, round(len(xs) * CALM_SHARE)))
+        calm = np.zeros(len(xs), dtype=bool)
+        calm[order[:cut]] = True
     mean = np.stack([xs[calm].mean(axis=0), xs[~calm].mean(axis=0)])
     var = np.maximum(np.stack([xs[calm].var(axis=0), xs[~calm].var(axis=0)]), VAR_FLOOR)
     trans = np.array([[0.98, 0.02], [0.08, 0.92]])
@@ -96,25 +101,25 @@ def fit_hmm(x: FloatArray, seg: IntArray) -> HMM | None:
         xi_sum = np.zeros((2, 2))
         w_sum = np.zeros(2)
         mx = np.zeros_like(m.mean)
-        mx2 = np.zeros_like(m.var)
         start_acc = np.zeros(2)
+        seg_gam: list[tuple[FloatArray, FloatArray]] = []
         for a, b in _segments(seg):
             d = dens[a:b]
             t_n = b - a
             alpha = np.zeros((t_n, 2))
             c = np.zeros(t_n)
             alpha[0] = m.start * d[0]
-            c[0] = alpha[0].sum()
+            c[0] = max(float(alpha[0].sum()), 1e-300)
             alpha[0] /= c[0]
             for t in range(1, t_n):
                 alpha[t] = (alpha[t - 1] @ m.trans) * d[t]
-                c[t] = alpha[t].sum()
+                c[t] = max(float(alpha[t].sum()), 1e-300)
                 alpha[t] /= c[t]
             beta = np.ones((t_n, 2))
             for t in range(t_n - 2, -1, -1):
                 beta[t] = (m.trans @ (d[t + 1] * beta[t + 1])) / c[t + 1]
             gam = alpha * beta
-            gam /= gam.sum(axis=1, keepdims=True)
+            gam /= np.maximum(gam.sum(axis=1, keepdims=True), 1e-300)
             start_acc += gam[0]
             if t_n > 1:
                 xi = (
@@ -130,16 +135,31 @@ def fit_hmm(x: FloatArray, seg: IntArray) -> HMM | None:
             xo = x[a:b][okw]
             w_sum += g.sum(axis=0)
             mx += g.T @ xo
-            mx2 += g.T @ (xo**2)
+            seg_gam.append((g, xo))
+        if np.any(w_sum <= 1e-12):
+            return None
         trans = xi_sum / np.maximum(gam_sum[:, None], 1e-300)
-        trans /= trans.sum(axis=1, keepdims=True)
+        trans /= np.maximum(trans.sum(axis=1, keepdims=True), 1e-300)
         mean = mx / w_sum[:, None]
-        var = np.maximum(mx2 / w_sum[:, None] - mean**2, VAR_FLOOR)
-        m = HMM(start_acc / start_acc.sum(), trans, mean, var)
+        mv = np.zeros_like(m.var)
+        for g, xo in seg_gam:
+            for k in range(2):
+                diff = xo - mean[k]
+                mv[k] += g[:, k] @ (diff**2)
+        var = np.maximum(mv / w_sum[:, None], VAR_FLOOR)
+        m = HMM(start_acc / max(float(start_acc.sum()), 1e-300), trans, mean, var)
     if m.var[0, 0] > m.var[1, 0]:  # state 1 must be the stress state
         perm = [1, 0]
         m = HMM(m.start[perm], m.trans[np.ix_(perm, perm)], m.mean[perm], m.var[perm])
-    if not np.isfinite(m.trans).all() or np.diag(m.trans).min() < MIN_PERSISTENCE:
+    if (
+        not (
+            np.isfinite(m.trans).all()
+            and np.isfinite(m.mean).all()
+            and np.isfinite(m.var).all()
+            and np.isfinite(m.start).all()
+        )
+        or np.diag(m.trans).min() < MIN_PERSISTENCE
+    ):
         return None
     return m
 

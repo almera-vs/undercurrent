@@ -65,8 +65,8 @@ class Effect:
 
     @property
     def shrunk(self) -> float:
-        """The effect the forecast uses."""
-        return self.common + self.shrink * (self.mean - self.pooled)
+        """The effect the forecast uses, shrunk toward the kept common part."""
+        return self.common + self.shrink * (self.mean - self.common)
 
 
 @dataclass(frozen=True)
@@ -108,11 +108,10 @@ def events_from(
 def _mean_se(evs: list[Event], cal: list[date]) -> tuple[float, float] | None:
     x = np.array([e.car for e in evs], dtype=np.float64)
     months = [f"{cal[min(e.entry_t, len(cal) - 1)]:%Y-%m}" for e in evs]
-    t, _, _ = study.cluster_t(x, [e.isin for e in evs], months)
-    mean = float(x.mean())
-    if not math.isfinite(t) or t == 0:
+    se, _ = study.cluster_se(x, [e.isin for e in evs], months)
+    if not math.isfinite(se) or se <= 0:
         return None
-    return mean, abs(mean / t)
+    return float(x.mean()), se
 
 
 def estimate(events: list[Event], cut_t: int, year: int, cal: list[date]) -> dict[str, Effect]:
@@ -175,12 +174,16 @@ def daily_effect(
     out = np.zeros((len(isins), len(cal)))
     by_year = effects_by_year(events, cal)
     year_of = [d.year for d in cal]
+    seg = study.calendar_segments(cal)
     latest: dict[tuple[int, str, int], int] = {}  # (stock, kind, session) → latest entry
     for e in events:
         i = pos.get(e.isin)
-        if i is None:
+        if i is None or not 0 <= e.entry_t < len(cal):
             continue
+        entry_seg = seg[e.entry_t]
         for t in range(e.entry_t, min(e.entry_t + HORIZON, len(cal))):
+            if seg[t] != entry_seg:
+                break
             k = (i, e.key, t)
             latest[k] = max(latest.get(k, -1), e.entry_t)
     for (i, key, t), entry in latest.items():

@@ -72,6 +72,7 @@ HORIZON = 20  # sessions the target looks ahead
 # evening's digest (study.DIGEST_CUTOFF_LOCAL, after the 17:05 close) and bought at the next.
 ENTRY_LAG = 1
 HISTORY = 260  # continuous sessions a stock needs before it can be scored
+MAX_HOLE_DAYS = 14  # calendar gap that splits the 1-year feature lookback (real lake holes)
 YEAR = 252
 MIN_RETURNS = 200  # of the last YEAR sessions, at least this many with a return
 LIQ = 60
@@ -166,6 +167,7 @@ class PickInputs:
     state: pl.DataFrame | None = None  # isin, trade_date, STATE_COLUMNS, known_at
     periodic: pl.DataFrame | None = None  # isin, event_date, known_at
     fundamentals: pl.DataFrame | None = None  # esef.snapshots: isin, known_at, ...
+    sectors: pl.DataFrame | None = None  # indicators_gpw: isin, trade_date, sector, known_at
 
 
 @dataclass
@@ -200,17 +202,22 @@ class Panel:
     # session of the latest periodic report up to each session (-1 before the first)
     last_periodic: npt.NDArray[np.int64]
     fund: dict[str, FloatArray]  # _FUND_COLUMNS and fy_end (ordinal), forward-filled
+    adj_close: FloatArray | None = None  # adjusted close (NaN where missing)
+    quarantined: BoolArray | None = None  # True on unverified >35% ex-date moves
+    major_seg: npt.NDArray[np.int64] | None = None  # breaks only at real holes (> MAX_HOLE_DAYS)
+    sector: npt.NDArray[np.object_] | None = None  # stocks × sessions GPW sector (forward-filled)
 
 
-def load_inputs(duckdb_file: Path, as_of: datetime) -> PickInputs:
+def load_inputs(duckdb_file: Path, as_of: datetime, data_dir: Path | None = None) -> PickInputs:
     """Read the gold tables and cut them at ``as_of`` by ``known_at``."""
     import duckdb
 
     con = duckdb.connect(str(duckdb_file))
     try:
         prices = con.sql(
-            "select isin, trade_date, ticker, close, adj_ret, coalesce(value_pln, 0) as value_pln, "
-            "(factor_source is not null)::int as ca, known_at from adjusted_prices "
+            "select isin, trade_date, ticker, close, adj_close, adj_ret, "
+            "coalesce(value_pln, 0) as value_pln, (factor_source is not null)::int as ca, "
+            "coalesce(quarantined, false) as quarantined, known_at from adjusted_prices "
             "where market = 'GPW'"
         ).pl()
         bench = con.sql(
@@ -235,7 +242,7 @@ def load_inputs(duckdb_file: Path, as_of: datetime) -> PickInputs:
         facts = con.sql("select * from fundamentals").pl() if "fundamentals" in tables else None
     finally:
         con.close()
-    from undercurrent import esef
+    from undercurrent import esef, indicators, lake
 
     fundamentals = esef.snapshots(facts) if facts is not None else None
     state_file = duckdb_file.parent / "gold" / STATE_FILE
@@ -248,7 +255,14 @@ def load_inputs(duckdb_file: Path, as_of: datetime) -> PickInputs:
         if state_file.exists()
         else None
     )
-    return cut_inputs(prices, bench, events, as_of, state, periodic, fundamentals)
+    sectors: pl.DataFrame | None = None
+    if data_dir is not None:
+        ind_df = lake.read_table(data_dir, "bronze", indicators.TABLE)
+        if ind_df is not None and ind_df.height:
+            sectors = ind_df.select("isin", "trade_date", "sector", "known_at").filter(
+                pl.col("isin").is_not_null() & pl.col("sector").is_not_null()
+            )
+    return cut_inputs(prices, bench, events, as_of, state, periodic, fundamentals, sectors)
 
 
 def cut_inputs(
@@ -259,6 +273,7 @@ def cut_inputs(
     state: pl.DataFrame | None = None,
     periodic: pl.DataFrame | None = None,
     fundamentals: pl.DataFrame | None = None,
+    sectors: pl.DataFrame | None = None,
 ) -> PickInputs:
     """Keep rows known by ``as_of`` and give events their signal key."""
     ts = pl.lit(as_of).cast(pl.Datetime("us", "UTC"))
@@ -290,6 +305,7 @@ def cut_inputs(
         fundamentals=(
             None if fundamentals is None else cut(fundamentals).sort(["isin", "known_at"])
         ),
+        sectors=None if sectors is None else cut(sectors).sort(["isin", "trade_date"]),
     )
 
 
@@ -305,6 +321,7 @@ def assert_point_in_time(inputs: PickInputs) -> None:
             "fundamentals",
             inputs.fundamentals if inputs.fundamentals is not None else pl.DataFrame(),
         ),
+        ("sectors", inputs.sectors if inputs.sectors is not None else pl.DataFrame()),
     ):
         if df.height and df["known_at"].max() > inputs.as_of:  # type: ignore[operator]
             raise LookAheadError(f"{name} has rows known after {inputs.as_of.isoformat()}")
@@ -329,18 +346,26 @@ def build_panel(inputs: PickInputs) -> Panel:
     n = len(isins)
     ret = np.full((n, t_n), np.nan)
     close = np.full((n, t_n), np.nan)
+    adj_close = np.full((n, t_n), np.nan)
+    quarantined = np.zeros((n, t_n), dtype=bool)
     turnover = np.zeros((n, t_n))
     corp = np.zeros((n, t_n))
     tickers = ["" for _ in isins]
     p = inputs.prices
-    for isin, d, tk, cl, r, v, ca in zip(
+    has_adj_close = "adj_close" in p.columns
+    has_quar = "quarantined" in p.columns
+    adj_closes = p["adj_close"].to_list() if has_adj_close else [None] * p.height
+    quars = p["quarantined"].to_list() if has_quar else [False] * p.height
+    for isin, d, tk, cl, acl, r, v, ca, qflag in zip(
         p["isin"].to_list(),
         p["trade_date"].to_list(),
         p["ticker"].to_list(),
         p["close"].to_list(),
+        adj_closes,
         p["adj_ret"].to_list(),
         p["value_pln"].to_list(),
         p["ca"].to_list(),
+        quars,
         strict=True,
     ):
         j = idx.get(d)
@@ -348,10 +373,14 @@ def build_panel(inputs: PickInputs) -> Panel:
             continue
         i = pos[isin]
         tickers[i] = tk or tickers[i]
-        if cl is not None:
+        if cl is not None and math.isfinite(cl):
             close[i, j] = cl
+        if acl is not None and math.isfinite(acl) and acl > 0:
+            adj_close[i, j] = acl
         if r is not None and math.isfinite(r):
             ret[i, j] = r
+        if qflag:
+            quarantined[i, j] = True
         turnover[i, j] = v or 0.0
         corp[i, j] = ca or 0
     news_daily = {name: np.zeros((n, t_n)) for name in NEWS_GROUPS}
@@ -373,14 +402,36 @@ def build_panel(inputs: PickInputs) -> Panel:
             news_daily[feat][row, j] += 1
         if val is not None and key in ("insider_tx:buy", "insider_tx:sell"):
             insider[row, j] += val if key.endswith("buy") else -val
+    seg = calendar_segments(cal)
+    major_seg = _major_segments(cal)
     lr = np.where(np.isfinite(ret), np.log1p(np.where(np.isfinite(ret), ret, 0.0)), 0.0)
+    if has_adj_close:
+        # Fill multi-session moves across single-stock non-trading days or 1-2 day glitches
+        # inside the same major segment, never across major lake holes or quarantined days.
+        for i in range(n):
+            prev_acl = math.nan
+            prev_seg = -1
+            for j in range(t_n):
+                if major_seg[j] != prev_seg:
+                    prev_acl = math.nan
+                    prev_seg = int(major_seg[j])
+                if quarantined[i, j]:
+                    lr[i, j] = 0.0
+                    prev_acl = adj_close[i, j] if math.isfinite(adj_close[i, j]) else math.nan
+                    continue
+                acl_j = adj_close[i, j]
+                if math.isfinite(acl_j):
+                    if not math.isfinite(ret[i, j]) and math.isfinite(prev_acl) and prev_acl > 0:
+                        lr[i, j] = math.log(acl_j / prev_acl)
+                    prev_acl = acl_j
     cum_mkt = np.concatenate([[0.0], np.cumsum(np.log1p(mkt))])
     n_ret = np.zeros((n, t_n + 1), dtype=np.int64)
     np.cumsum(np.isfinite(ret), axis=1, out=n_ret[:, 1:])
     st = _state_arrays(inputs.state, idx, pos, (n, t_n))
+    sec_grid = _sector_grid(inputs.sectors, cal, pos, (n, t_n))
     return Panel(
         cal=cal,
-        seg=calendar_segments(cal),
+        seg=seg,
         isins=isins,
         tickers=tickers,
         ret=ret,
@@ -405,7 +456,47 @@ def build_panel(inputs: PickInputs) -> Panel:
         signal_effect=st["signal_effect"],
         last_periodic=_last_periodic(inputs.periodic, idx, pos, (n, t_n)),
         fund=_fund_arrays(inputs.fundamentals, cal, pos, (n, t_n)),
+        adj_close=adj_close if has_adj_close else None,
+        quarantined=quarantined if has_quar else None,
+        major_seg=major_seg,
+        sector=sec_grid,
     )
+
+
+def _major_segments(cal: list[date]) -> npt.NDArray[np.int64]:
+    """Segment numbers breaking only at multi-week lake holes (> MAX_HOLE_DAYS calendar days)."""
+    out = np.zeros(len(cal), dtype=np.int64)
+    for i in range(1, len(cal)):
+        out[i] = out[i - 1] + ((cal[i] - cal[i - 1]).days > MAX_HOLE_DAYS)
+    return out
+
+
+def _sector_grid(
+    sectors: pl.DataFrame | None,
+    cal: list[date],
+    pos: dict[str, int],
+    shape: tuple[int, int],
+) -> npt.NDArray[np.object_] | None:
+    """Point-in-time GPW sector group per stock × session, strictly forward-filled."""
+    if sectors is None or not sectors.height or not cal:
+        return None
+    from undercurrent.valuation import sector_group
+
+    grid = np.full(shape, "", dtype=object)
+    for isin, d, sec in zip(
+        sectors["isin"].to_list(),
+        sectors["trade_date"].to_list(),
+        sectors["sector"].to_list(),
+        strict=True,
+    ):
+        i = pos.get(isin)
+        grp = sector_group(sec)
+        if i is None or not grp:
+            continue
+        j = bisect.bisect_left(cal, d)
+        if j < shape[1]:
+            grid[i, j:] = grp
+    return grid
 
 
 def _last_periodic(
@@ -444,7 +535,11 @@ def _fund_arrays(
         j = first_session_after(r["known_at"], cal)
         if i is None or j >= shape[1]:
             continue
-        out["fy_end"][i, j:] = r["fiscal_year_end"].toordinal()
+        fy_ord = float(r["fiscal_year_end"].toordinal())
+        # Never let a late-arriving filing for an older fiscal year overwrite a newer one.
+        if math.isfinite(out["fy_end"][i, j]) and fy_ord < out["fy_end"][i, j]:
+            continue
+        out["fy_end"][i, j:] = fy_ord
         for c in _FUND_COLUMNS:
             out[c][i, j:] = np.nan if r[c] is None else r[c]
     return out
@@ -503,7 +598,9 @@ def _excess_log(panel: Panel, lo: int, hi: int) -> FloatArray:
 def eligible(panel: Panel, t: int) -> BoolArray:
     """Stocks that can be scored at ``t``: a year of continuous history, liquid enough."""
     n = len(panel.isins)
-    if t < HISTORY - 1 or panel.seg[t - HISTORY + 1] != panel.seg[t]:
+    mseg = getattr(panel, "major_seg", None)
+    seg_ref = mseg if mseg is not None else panel.seg
+    if t < HISTORY - 1 or seg_ref[t - HISTORY + 1] != seg_ref[t]:
         return np.zeros(n, dtype=bool)
     known = panel.n_ret[:, t + 1] - panel.n_ret[:, t + 1 - YEAR]
     ok = known >= MIN_RETURNS
@@ -523,7 +620,7 @@ def raw_features(panel: Panel, t: int) -> FloatArray:
     out[:, col["mom_12_1"]] = _excess_log(panel, t - YEAR + 1, t - 21)
     out[:, col["mom_6_1"]] = _excess_log(panel, t - 125, t - 21)
     out[:, col["rev_1m"]] = _excess_log(panel, t - 19, t)
-    log_p = panel.cum[:, t - YEAR + 2 : t + 2]  # log price index after each session
+    log_p = panel.cum[:, t - YEAR + 1 : t + 2]  # 253 log-price levels spanning the YEAR returns
     out[:, col["off_high"]] = log_p[:, -1] - log_p.max(axis=1)
     run_max = np.maximum.accumulate(log_p, axis=1)
     out[:, col["drawdown"]] = (run_max - log_p).max(axis=1)
@@ -532,7 +629,7 @@ def raw_features(panel: Panel, t: int) -> FloatArray:
         out[:, col["vol_60"]] = np.nanstd(r60, axis=1)
     y = panel.ret[:, t - YEAR + 1 : t + 1]
     x = panel.mkt[t - YEAR + 1 : t + 1]
-    m = np.isfinite(y)
+    m = np.isfinite(y) & np.isfinite(x)[None, :]
     cnt = m.sum(axis=1)
     xs = np.where(m, x, 0.0)
     ys = np.where(m, y, 0.0)
@@ -596,9 +693,36 @@ def _event_features(
 
 def _fundamental_features(panel: Panel, t: int, out: FloatArray, col: dict[str, int]) -> None:
     """The latest annual report's ratios known at ``t``, missing once they are too old."""
-    fresh = panel.cal[t].toordinal() - panel.fund["fy_end"][:, t] <= FUND_STALE_DAYS
-    with np.errstate(invalid="ignore", divide="ignore"):
-        ey = panel.fund["eps_pln"][:, t] / panel.close[:, t]
+    fy_ord = panel.fund["fy_end"][:, t]
+    fresh = panel.cal[t].toordinal() - fy_ord <= FUND_STALE_DAYS
+    eps = panel.fund["eps_pln"][:, t]
+    if panel.adj_close is not None:
+        # Adjust EPS for splits/corporate actions between the fiscal year end and session t:
+        # eps_adj = eps * (adj_close[fy] / close[fy]) / (adj_close[t] / close[t]),
+        # so eps_adj / close[t] = eps * (adj_close[fy] / close[fy]) / adj_close[t].
+        cal_ords = np.array([d.toordinal() for d in panel.cal], dtype=np.int64)
+        adj_ratio = np.ones(len(panel.isins), dtype=np.float64)
+        for i in np.nonzero(fresh & np.isfinite(eps))[0]:
+            j_fy = int(np.searchsorted(cal_ords, int(fy_ord[i]), side="right")) - 1
+            if (
+                j_fy >= 0
+                and panel.seg[j_fy] == panel.seg[t]
+                and math.isfinite(panel.adj_close[i, j_fy])
+                and math.isfinite(panel.close[i, j_fy])
+                and panel.close[i, j_fy] > 0
+                and math.isfinite(panel.adj_close[i, t])
+                and panel.adj_close[i, t] > 0
+                and math.isfinite(panel.close[i, t])
+                and panel.close[i, t] > 0
+            ):
+                f_fy = panel.adj_close[i, j_fy] / panel.close[i, j_fy]
+                f_t = panel.adj_close[i, t] / panel.close[i, t]
+                adj_ratio[i] = f_fy / f_t
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ey = eps * adj_ratio / panel.close[:, t]
+    else:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ey = eps / panel.close[:, t]
     out[:, col["earnings_yield"]] = np.where(fresh, ey, np.nan)
     for c in ("profitability", "asset_growth", "accruals"):
         out[:, col[c]] = np.where(fresh, panel.fund[c][:, t], np.nan)
@@ -624,16 +748,27 @@ def forward_excess(panel: Panel, t: int, h: int = HORIZON) -> FloatArray:
     """Compounded stock minus WIG return over the ``h`` sessions after the entry close.
 
     The entry is ``ENTRY_LAG`` sessions after the rebalance ``t``, so the return runs over
-    sessions ``t+ENTRY_LAG+1 .. t+ENTRY_LAG+h``. NaN if not all of them are known.
+    sessions ``t+ENTRY_LAG+1 .. t+ENTRY_LAG+h``. Bridges single-stock non-trading days via
+    ``adj_close`` (when available), and returns NaN across calendar holes, quarantined
+    corporate-action jumps, or delistings (no price at/after exit ``b``).
     """
     n = len(panel.isins)
     a, b = t + ENTRY_LAG, t + ENTRY_LAG + h
     if b >= len(panel.cal) or panel.seg[b] != panel.seg[t]:
         return np.full(n, np.nan)
-    known = panel.n_ret[:, b + 1] - panel.n_ret[:, a + 1]
     stock = np.exp(panel.cum[:, b + 1] - panel.cum[:, a + 1]) - 1
     market = math.exp(panel.cum_mkt[b + 1] - panel.cum_mkt[a + 1]) - 1
-    return np.where(known == h, stock - market, np.nan)
+    acl = getattr(panel, "adj_close", None)
+    if acl is not None:
+        has_entry = np.isfinite(acl[:, : a + 1]).any(axis=1)
+        has_exit = np.isfinite(acl[:, b:]).any(axis=1)
+        quar = getattr(panel, "quarantined", None)
+        bad_q = quar[:, a + 1 : b + 1].any(axis=1) if quar is not None else np.zeros(n, dtype=bool)
+        ok = has_entry & has_exit & ~bad_q
+    else:
+        known = panel.n_ret[:, b + 1] - panel.n_ret[:, a + 1]
+        ok = known == h
+    return np.where(ok, stock - market, np.nan)
 
 
 def hold_excess(panel: Panel, i: int, t: int, t2: int) -> float:
@@ -641,12 +776,18 @@ def hold_excess(panel: Panel, i: int, t: int, t2: int) -> float:
 
     A pick made on the close of ``t`` is bought at the entry close ``ENTRY_LAG`` sessions
     later and sold at the entry close of the next pick, made on ``t2`` (or at the last close
-    known, for a holding still open). NaN before the entry. A session without a trade counts
-    as an unchanged price.
+    known, for a holding still open). NaN before the entry, across a hole, or if the holding
+    spans a quarantined corporate-action jump or a delisting (no price at/after exit).
     """
     last = len(panel.cal) - 1
     a, b = t + ENTRY_LAG, min(t2 + ENTRY_LAG, last)
     if t2 <= t or b <= a or panel.seg[b] != panel.seg[t]:
+        return math.nan
+    quar = getattr(panel, "quarantined", None)
+    if quar is not None and bool(quar[i, a + 1 : b + 1].any()):
+        return math.nan
+    acl = getattr(panel, "adj_close", None)
+    if acl is not None and not np.isfinite(acl[i, b:]).any():
         return math.nan
     stock = math.exp(panel.cum[i, b + 1] - panel.cum[i, a + 1]) - 1
     market = math.exp(panel.cum_mkt[b + 1] - panel.cum_mkt[a + 1]) - 1

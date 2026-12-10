@@ -99,6 +99,7 @@ class GarchParams:
     beta: FloatArray
     target: FloatArray  # unconditional variance v
     weight: FloatArray | None = None  # w, the range's share of the innovation (0 without)
+    rv_scale: FloatArray | None = None  # E[r²] / E[rv] on training window, so E[e²] = v
 
     @property
     def w(self) -> FloatArray:
@@ -164,7 +165,7 @@ def fit_garch(
     ok = (cnt >= MIN_FIT) & (target > floor)
     if not ok.any() or hi <= lo:
         nan = np.full(n, np.nan)
-        return GarchParams(nan, nan.copy(), nan.copy(), nan.copy())
+        return GarchParams(nan, nan.copy(), nan.copy(), nan.copy(), nan.copy())
     weights = np.array(WEIGHTS if rv is not None else (0.0,))
     g = len(GRID_ALPHA)
     a = np.tile(GRID_ALPHA, len(weights))[None, :]
@@ -176,7 +177,17 @@ def fit_garch(
     h = np.repeat(tv, a.shape[1], axis=1)
     ll = np.zeros_like(h)
     s = seg[lo:hi]
-    x = rv[:, lo:hi] if rv is not None else None
+    rv_scale = np.ones(n, dtype=np.float64)
+    x: FloatArray | None = None
+    if rv is not None:
+        raw_x = rv[:, lo:hi]
+        both = known & np.isfinite(raw_x) & (raw_x > 0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            r2_sum = np.where(both, r0**2, 0.0).sum(axis=1)
+            rv_sum = np.where(both, raw_x, 0.0).sum(axis=1)
+            scale = np.where((both.sum(axis=1) >= EWMA_WARMUP) & (rv_sum > 0), r2_sum / rv_sum, 1.0)
+        rv_scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
+        x = raw_x * rv_scale[:, None]
     for j in range(r.shape[1]):
         if j and s[j] != s[j - 1]:
             h[:] = tv
@@ -184,11 +195,17 @@ def fit_garch(
         k = known[:, j : j + 1]
         ll -= np.where(k, 0.5 * (np.log(h) + r2 / h), 0.0)
         e2 = _innovation(r2, x[:, j : j + 1] if x is not None else None, w)
-        h = omega + np.where(k, a * e2 + b * h, p * h)
+        h = np.maximum(omega + np.where(k, a * e2 + b * h, p * h), floor)
     best = np.argmax(ll, axis=1)
     alpha = np.where(ok, a[0, best], np.nan)
     beta = np.where(ok, p[0, best] - a[0, best], np.nan)
-    return GarchParams(alpha, beta, np.where(ok, target, np.nan), np.where(ok, w[0, best], np.nan))
+    return GarchParams(
+        alpha,
+        beta,
+        np.where(ok, target, np.nan),
+        np.where(ok, w[0, best], np.nan),
+        np.where(ok, rv_scale, np.nan),
+    )
 
 
 def _garch_path(
@@ -210,6 +227,11 @@ def _garch_path(
     b = np.where(ok, prm.beta, 0.0)
     v = np.where(ok, prm.target, 1.0)
     wt = np.where(ok, np.nan_to_num(prm.w), 0.0)
+    rv_sc = (
+        np.where(ok & np.isfinite(prm.rv_scale), prm.rv_scale, 1.0)
+        if prm.rv_scale is not None
+        else np.ones(n, dtype=np.float64)
+    )
     p = a + b
     omega = v * (1 - p)
     h = v.copy()
@@ -218,7 +240,8 @@ def _garch_path(
             h = v.copy()
         r = ret[:, t]
         k = np.isfinite(r)
-        e2 = _innovation(np.where(k, r, 0.0) ** 2, rv[:, t] if rv is not None else None, wt)
+        rv_t = rv[:, t] * rv_sc if rv is not None else None
+        e2 = _innovation(np.where(k, r, 0.0) ** 2, rv_t, wt)
         h = np.maximum(omega + np.where(k, a * e2 + b * h, p * h), floor)
         out[:, j] = np.where(ok, h, np.nan)
     return out

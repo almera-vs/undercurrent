@@ -46,6 +46,7 @@ IntArray = npt.NDArray[np.int64]
 
 N = 15  # names held
 KEEP = 45  # a held name stays while it ranks inside this many
+MAX_PER_SECTOR = 4  # at most this many names from one GPW sector group (when sectors are known)
 
 
 @dataclass(frozen=True)
@@ -59,19 +60,62 @@ class Forecast:
     expected: FloatArray
     cost: FloatArray
     scale: FloatArray  # forecast 20-session σ
+    sectors: tuple[str, ...] | None = None  # GPW sector group per entry in ``stocks``
 
 
-def choose(held: dict[int, float], stocks: IntArray, expected: FloatArray) -> list[int]:
-    """Panel rows to hold this week, best forecast first (see the module docstring)."""
+def choose(
+    held: dict[int, float],
+    stocks: IntArray,
+    expected: FloatArray,
+    sectors: tuple[str, ...] | None = None,
+    max_per_sector: int = MAX_PER_SECTOR,
+) -> list[int]:
+    """Panel rows to hold this week, best forecast first (see the module docstring).
+
+    When ``sectors`` is given (GPW sector group per row of ``stocks``), at most
+    ``max_per_sector`` stocks from any single known sector group are held (best-ranked kept
+    first), with a fallback pass if too few distinct sectors exist to reach ``N``.
+    """
     order = [int(stocks[i]) for i in np.argsort(-expected, kind="stable")]
     rank = {s: r for r, s in enumerate(order)}
-    keep = sorted((s for s in held if rank.get(s, KEEP) < KEEP), key=rank.__getitem__)[:N]
-    out = list(keep)
+    sec_of: dict[int, str] = (
+        {int(s): sec for s, sec in zip(stocks, sectors, strict=True)} if sectors is not None else {}
+    )
+    sec_count: dict[str, int] = {}
+
+    def can_add(s: int) -> bool:
+        sec = sec_of.get(s, "")
+        return not sec or sec_count.get(sec, 0) < max_per_sector
+
+    def add(s: int, dst: list[int]) -> None:
+        dst.append(s)
+        sec = sec_of.get(s, "")
+        if sec:
+            sec_count[sec] = sec_count.get(sec, 0) + 1
+
+    out: list[int] = []
+    # 1. Keep held names still inside the KEEP band (best-ranked first), respecting sector cap
+    for s in sorted((s for s in held if rank.get(s, KEEP) < KEEP), key=rank.__getitem__):
+        if len(out) >= N:
+            break
+        if can_add(s):
+            add(s, out)
+    # 2. Fill remaining slots with the best-ranked fresh names respecting sector cap
+    chosen = set(out)
     for s in order:
         if len(out) >= N:
             break
-        if s not in keep:
-            out.append(s)
+        if s not in chosen and can_add(s):
+            add(s, out)
+            chosen.add(s)
+    # 3. Fallback: if universe has too few sectors to fill N under the cap, stay fully invested
+    if len(out) < min(N, len(order)):
+        for s in order:
+            if len(out) >= N:
+                break
+            if s not in chosen:
+                out.append(s)
+                chosen.add(s)
     return sorted(out, key=rank.__getitem__)
 
 
@@ -87,7 +131,7 @@ def trade_cost(old: dict[int, float], new: dict[int, float], cost: dict[int, flo
 
 def step(f: Forecast, held: dict[int, float]) -> tuple[dict[int, float], float]:
     """The week's weights, and the cost of getting there from ``held``."""
-    new = weights(choose(held, f.stocks, f.expected))
+    new = weights(choose(held, f.stocks, f.expected, f.sectors))
     costs = {int(s): float(c) for s, c in zip(f.stocks, f.cost, strict=True)}
     return new, trade_cost(held, new, costs)
 
@@ -101,12 +145,17 @@ def walk(
     wrows: list[dict[str, object]] = []
     for f in forecasts:
         new, cost = step(f, held)
+        invested = float(sum(new.values()))
         g = [(w, hold_excess(panel, i, f.t, f.nxt)) for i, w in new.items()]
         known = [(w, x) for w, x in g if math.isfinite(x)]
-        gross = float(sum(w * x for w, x in known)) if known or not g else math.nan
+        known_w = float(sum(w for w, _ in known))
+        gross = (
+            float(sum(w * x for w, x in known) * (invested / known_w))
+            if known_w > 0
+            else (0.0 if not g else math.nan)
+        )
         univ = [hold_excess(panel, int(i), f.t, f.nxt) for i in f.stocks]
         universe = float(np.nanmean(univ)) if np.isfinite(univ).any() else math.nan
-        invested = float(sum(new.values()))
         turnover = float(sum(abs(new.get(i, 0.0) - held.get(i, 0.0)) for i in set(new) | set(held)))
         rows.append(
             {

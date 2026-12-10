@@ -25,6 +25,18 @@
     return out;
   }
 
+  function perSegmentMany(f, k, seg, arrays) {
+    var n = arrays[0].length, outs = [];
+    for (var j = 0; j < k; j++) outs.push(nans(n));
+    segments(seg, n).forEach(function (s) {
+      var parts = f.apply(null, arrays.map(function (a) { return a.slice(s[0], s[1]); }));
+      for (var j = 0; j < k; j++) {
+        for (var i = 0; i < parts[j].length; i++) outs[j][s[0] + i] = parts[j][i];
+      }
+    });
+    return outs;
+  }
+
   function mean(x, a, b) { var s = 0; for (var i = a; i < b; i++) s += x[i]; return s / (b - a); }
 
   // y = α·x + (1 − α)·y₋₁, started at index n − 1 from the mean of the first n
@@ -106,7 +118,7 @@
 
   function adx1(h, l, c, n) {
     var len = c.length, out = [nans(len), nans(len), nans(len)];
-    if (len <= 2 * n) return out;
+    if (len <= n) return out;
     var pdm = [], mdm = [], tr = [];
     for (var i = 1; i < len; i++) {
       var up = h[i] - h[i - 1], down = l[i - 1] - l[i];
@@ -137,8 +149,8 @@
     rsi: function (c, n, seg) { return perSegment(function (x) { return rsi1(x, n || 14); }, seg, [c]); },
     macd: function (c, seg, fast, slow, signal) {
       fast = fast || 12; slow = slow || 26; signal = signal || 9;
-      var line = perSegment(function (x) { return macd1(x, fast, slow, signal)[0]; }, seg, [c]);
-      var sig = perSegment(function (x) { return macd1(x, fast, slow, signal)[1]; }, seg, [c]);
+      var pair = perSegmentMany(function (x) { return macd1(x, fast, slow, signal); }, 2, seg, [c]);
+      var line = pair[0], sig = pair[1];
       return [line, sig, line.map(function (v, i) { return v - sig[i]; })];
     },
     bollinger: function (c, seg, n, k) {
@@ -158,9 +170,7 @@
     },
     adx: function (h, l, c, n, seg) {
       n = n || 14;
-      return [0, 1, 2].map(function (k) {
-        return perSegment(function (a, b, x) { return adx1(a, b, x, n)[k]; }, seg, [h, l, c]);
-      });
+      return perSegmentMany(function (a, b, x) { return adx1(a, b, x, n); }, 3, seg, [h, l, c]);
     },
     fillRange: function (h, l, c) {
       var hh = c.map(function (x, i) { var v = h[i] > 0 ? h[i] : x; return Math.max(v, x); });

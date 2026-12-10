@@ -573,15 +573,26 @@ PL: dict[str, str] = {
     "No live picks yet.": "Jeszcze nie ma wyborów na żywo.",
     "Limitations": "Ograniczenia",
     "pick_limits": (
-        "Brak danych finansowych spółek (zyski, wartość rynkowa, wskaźniki): model widzi tylko "
-        "kursy, obroty i raporty bieżące. Historia w bazie ma luki, a model uczy się tylko "
-        "na ciągłych okresach. Koszt każdej zamiany to 2% (cały obrót: kupno i sprzedaż). "
-        "Jedna spółka to dużo szumu: ranking jako całość jest bardziej wiarygodny niż "
-        "pojedynczy wybór."
+        "Model korzysta z kursów, obrotów, raportów bieżących i okresowych oraz (gdy "
+        "poprawiają trafność na walidacji) rocznych sprawozdań ESEF. Każda transakcja ponosi "
+        "własny szacowany koszt obrotu spółki (spread + prowizja + wpływ na rynek), a koszyk "
+        "ogranicza ekspozycję do maksymalnie 4 spółek z jednej grupy sektorowej. Pojedyncza "
+        "spółka to dużo szumu: ranking i koszyk 15 spółek są bardziej wiarygodne niż jeden wybór."
     ),
     "pick_not_ready": (
         "Za mało ciągłej historii notowań do dziś, by ocenić spółki. Wybór pojawi się, gdy "
         "baza będzie miała rok ciągłych notowań kończących się dzisiejszą sesją."
+    ),
+    "pick_unavailable": (
+        "Nie udało się dziś wyliczyć spółki tygodnia. Szczegóły znajdziesz na stronie procesu."
+    ),
+    "Pipeline status": "Status procesu",
+    (
+        "{k} stocks in equal parts (at most {sec} per sector). "
+        "A stock stays until it drops out of the best {m}."
+    ): (
+        "{k} spółek w równych częściach (maks. {sec} z jednego sektora). Spółka zostaje, "
+        "dopóki nie wypadnie z najlepszych {m}."
     ),
     "Stock of the week: {t}": "Spółka tygodnia: {t}",
     "the model: {v}": "model: {v}",
@@ -601,8 +612,10 @@ PL: dict[str, str] = {
     ),
     "Switching rule": "Reguła zamiany",
     "g_hysteresis": (
-        "Wybór zmienia się tylko, gdy nowy lider ma oczekiwany wynik lepszy o więcej niż koszt "
-        "zamiany (2%). Bez tego model wymieniałby spółkę co tydzień i koszty zjadłyby wynik."
+        "Koszyk trzyma 15 spółek (maks. 4 z jednej grupy sektorowej) i sprzedaje posiadaną "
+        "spółkę dopiero, gdy wypadnie poza najlepsze 45 — bez tego obrót i koszty transakcji "
+        "zjadłyby wynik. W porównawczym wyborze jednej spółki zamiana następuje dopiero, gdy "
+        "nowy lider przewyższa obecny o więcej niż własny koszt obrotu."
     ),
     "Live record vs backtest": "Zapis na żywo a test historyczny",
     "g_live": (
@@ -1838,14 +1851,19 @@ EN_OVERRIDES: dict[str, str] = {
         "forecast. Only this result really counts."
     ),
     "pick_limits": (
-        "No company financials (earnings, market value, ratios): the model sees only prices, "
-        "turnover and current reports. The lake's history has holes, and the model learns "
-        "only from continuous stretches. Every switch costs 2% (a full round trip). One stock "
-        "is a lot of noise: the ranking as a whole is more reliable than a single pick."
+        "The model reads prices, turnover, current and periodic reports, and (when past "
+        "validation supports them) annual ESEF ratios. Every trade pays each stock's own "
+        "estimated round-trip cost (spread + commission + impact), and the basket caps any "
+        "single sector group at 4 names. One stock is a lot of noise: the ranking and the "
+        "15-stock basket are more reliable than a single pick."
     ),
     "pick_not_ready": (
         "Not enough continuous price history up to today to score stocks. The pick appears "
         "once the lake has a year of continuous sessions ending today."
+    ),
+    "pick_unavailable": (
+        "Stock of the week could not be computed on this run. "
+        "Check the pipeline status for details."
     ),
     "g_ic": (
         "Rank correlation: whether stocks scored higher really did better afterwards than "
@@ -1858,9 +1876,10 @@ EN_OVERRIDES: dict[str, str] = {
         "can be taken apart."
     ),
     "g_hysteresis": (
-        "The pick changes only when the new leader's expected result is better by more than "
-        "the cost of switching (2%). Without it the model would swap every week and costs "
-        "would eat the result."
+        "The basket holds 15 names (at most 4 from one sector group) and keeps each held stock "
+        "until it drops out of the best 45 — without a rank band, weekly turnover and trading "
+        "costs would eat the result. In the single-pick comparison, a switch happens only when "
+        "the new leader beats the current holding by more than its own round-trip cost."
     ),
     "g_live": (
         "The backtest computes how the model would have picked in the past, on data it had "

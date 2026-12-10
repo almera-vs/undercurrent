@@ -130,7 +130,7 @@ def load_inputs(duckdb_file: Path, as_of: datetime) -> StudyInputs:
         ).pl()
         rets = con.sql(
             "select isin, trade_date, adj_ret, volume, close, value_pln, known_at "
-            "from adjusted_prices where adj_ret is not null"
+            "from adjusted_prices"
         ).pl()
         bench = con.sql(
             "select b.trade_date, b.wig_ret, s.known_at from benchmark_returns b "
@@ -241,12 +241,7 @@ def digest_window(day: date, sessions: list[date]) -> tuple[datetime, datetime]:
     previous weekday is used.
     """
     i = bisect.bisect_left(sessions, day)
-    if i > 0:
-        prev = sessions[i - 1]
-    else:
-        prev = day - timedelta(days=1)
-        while prev.weekday() >= 5:
-            prev -= timedelta(days=1)
+    prev = sessions[i - 1] if i > 0 else gpw_calendar.last_session(day - timedelta(days=1))
 
     def cut(d: date) -> datetime:
         return datetime.combine(d, DIGEST_CUTOFF_LOCAL, tzinfo=WARSAW).astimezone(UTC)
@@ -324,13 +319,15 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
             strict=True,
         ):
             i = idx.get(d)
-            if i is not None and r is not None and math.isfinite(r):
+            if i is None:
+                continue
+            if r is not None and math.isfinite(r):
                 arr[i] = r
-                traded[i] = bool(v and v > 0)
-                if c is not None:
-                    close[i] = c
-                if val is not None and math.isfinite(val):
-                    turnover[i] = val
+            traded[i] = bool(v and v > 0)
+            if c is not None and math.isfinite(c):
+                close[i] = c
+            if val is not None and math.isfinite(val):
+                turnover[i] = val
         by_isin[str(isin[0])] = arr
         traded_by_isin[str(isin[0])] = traded
         close_by_isin[str(isin[0])] = close
@@ -349,11 +346,13 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
             continue
         traded = traded_by_isin[row["isin"]]
         hist = slice(max(0, e - LIQ_WINDOW), e)
-        known = np.isfinite(ri[hist]) & (seg[hist] == seg[e])
+        same_seg = seg[hist] == seg[e]
+        known = np.isfinite(ri[hist]) & same_seg
         if known.sum() < MIN_HISTORY or traded[hist][known].mean() < MIN_TRADED_SHARE:
             continue
         if has_liquidity and not buyable(
-            close_by_isin[row["isin"]][hist][known], turnover_by_isin[row["isin"]][hist][known]
+            close_by_isin[row["isin"]][hist][same_seg],
+            turnover_by_isin[row["isin"]][hist][same_seg],
         ):
             continue
         pos = e + offsets
@@ -442,35 +441,83 @@ def _codes(groups: list[str]) -> tuple[npt.NDArray[np.int64], int]:
     return np.array([pos[g] for g in groups], dtype=np.int64), len(pos)
 
 
-def _boot_weights(
-    rng: np.random.Generator, groups: list[str], groups2: list[str] | None, draws: int
-) -> FloatArray:
-    """Bootstrap weights (draws x observations) for resampling whole clusters.
-
-    One way: each draw resamples the clusters with replacement, and an observation's weight
-    is how often its cluster was drawn. Two ways (pigeonhole bootstrap): both sets of clusters
-    are resampled independently and the weights multiply.
-    """
+def _boot_weights(rng: np.random.Generator, groups: list[str], draws: int) -> FloatArray:
+    """Bootstrap weights (draws x observations) for resampling whole clusters."""
     idx, g = _codes(groups)
-    w = rng.multinomial(g, np.full(g, 1.0 / g), size=draws)[:, idx].astype(np.float64)
-    if groups2 is not None:
-        idx2, g2 = _codes(groups2)
-        w *= rng.multinomial(g2, np.full(g2, 1.0 / g2), size=draws)[:, idx2]
-    return w
+    return rng.multinomial(g, np.full(g, 1.0 / g), size=draws)[:, idx].astype(np.float64)
+
+
+def _two_way_scale(
+    x: FloatArray, groups: list[str], groups2: list[str]
+) -> tuple[list[str], FloatArray | float]:
+    """Base cluster grouping and CGM variance ratio for two-way clustered bootstrap.
+
+    Standard pigeonhole (product-multinomial) weights have Var(W_i) ≈ 3 on sparse crossed
+    panels, inflating CIs by √3 even on i.i.d. data. Resampling the dominant cluster dimension
+    and scaling centered draws by √(Var_CGM / Var_base) preserves cluster-level skewness while
+    matching the exact Cameron–Gelbach–Miller two-way variance.
+    """
+    n = x.shape[0]
+    if x.ndim == 1:
+        dev = x - x.mean()
+        v1, g1 = _cluster_var(dev, groups)
+        v2, g2 = _cluster_var(dev, groups2)
+        if g1 < 2 or g2 < 2:
+            return groups, 1.0
+        both = [f"{a}|{b}" for a, b in zip(groups, groups2, strict=True)]
+        v12, _ = _cluster_var(dev, both)
+        two_way = v1 + v2 - v12
+        v_cgm = two_way if two_way > 0 else max(v1, v2)
+        if v1 >= v2 and v1 > 0:
+            return groups, math.sqrt(v_cgm / v1)
+        if v2 > 0:
+            return groups2, math.sqrt(v_cgm / v2)
+        return groups, 1.0
+    dev2 = x - x.mean(axis=0, keepdims=True)
+    idx1, g1 = _codes(groups)
+    idx2, g2 = _codes(groups2)
+    if g1 < 2 or g2 < 2 or n < 2:
+        return groups, np.ones(x.shape[1], dtype=np.float64)
+    both = [f"{a}|{b}" for a, b in zip(groups, groups2, strict=True)]
+    idx12, g12 = _codes(both)
+
+    def cvar_mat(idx: npt.NDArray[np.int64], g: int) -> FloatArray:
+        if g < 2:
+            return np.zeros(x.shape[1], dtype=np.float64)
+        scores = np.zeros((g, x.shape[1]), dtype=np.float64)
+        np.add.at(scores, idx, dev2)
+        return np.asarray(g / (g - 1) * (scores**2).sum(axis=0), dtype=np.float64)
+
+    v1m, v2m, v12m = cvar_mat(idx1, g1), cvar_mat(idx2, g2), cvar_mat(idx12, g12)
+    tw = v1m + v2m - v12m
+    vcgm = np.where(tw > 0, tw, np.maximum(v1m, v2m))
+    use_first = float(v1m.sum()) >= float(v2m.sum())
+    base_v = v1m if use_first else v2m
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where(base_v > 0, np.sqrt(vcgm / base_v), 1.0)
+    return (groups if use_first else groups2), np.asarray(ratio, dtype=np.float64)
 
 
 def _boot_means(
     x: FloatArray, groups: list[str], groups2: list[str] | None, seed: int
 ) -> FloatArray:
     """Bootstrap distribution of the mean of ``x`` (a vector, or events x days)."""
+    base_groups = groups
+    scale: FloatArray | float = 1.0
+    if groups2 is not None:
+        base_groups, scale = _two_way_scale(x, groups, groups2)
     rng = np.random.default_rng(seed)
     out = []
     for i in range(0, BOOTSTRAP_DRAWS, 200):  # in chunks, to bound memory
-        w = _boot_weights(rng, groups, groups2, min(200, BOOTSTRAP_DRAWS - i))
+        w = _boot_weights(rng, base_groups, min(200, BOOTSTRAP_DRAWS - i))
         s = w.sum(axis=1)
         ok = s > 0
         out.append((w[ok] @ x) / (s[ok] if x.ndim == 1 else s[ok][:, None]))
-    return np.concatenate(out)
+    means = np.concatenate(out)
+    if groups2 is not None:
+        center = x.mean(axis=0)
+        means = center + (means - center) * scale
+    return np.asarray(means, dtype=np.float64)
 
 
 def bootstrap_ci_clustered(
@@ -508,10 +555,10 @@ def _cluster_var(dev: FloatArray, groups: list[str]) -> tuple[float, int]:
     return g / (g - 1) * float((score**2).sum()), g
 
 
-def cluster_t(
+def cluster_se(
     values: FloatArray, groups: list[str], groups2: list[str] | None = None
-) -> tuple[float, float, int]:
-    """t-statistic of the mean with cluster-robust (CR1) standard error; (t, p, clusters).
+) -> tuple[float, int]:
+    """Cluster-robust (CR1) standard error of the mean and cluster count; ``(se, clusters)``.
 
     One way: ``se² = G/(G−1) · Σ_g (Σ_{i∈g} (x_i − x̄))² / n²`` with ``G − 1`` degrees of
     freedom; with one observation per cluster this is the usual standard error of the mean.
@@ -519,19 +566,29 @@ def cluster_t(
     their intersection is subtracted; degrees of freedom come from the smaller cluster count.
     """
     n = len(values)
+    if n < 2:
+        return math.nan, len(set(groups))
     dev = values - values.mean()
     var, g = _cluster_var(dev, groups)
     if g < 2:
-        return math.nan, math.nan, g
+        return math.nan, g
     if groups2 is not None:
         var2, g2 = _cluster_var(dev, groups2)
-        if g2 >= 2:
-            both = [f"{a}|{b}" for a, b in zip(groups, groups2, strict=True)]
-            two_way = var + var2 - _cluster_var(dev, both)[0]
-            var = two_way if two_way > 0 else max(var, var2)
-            g = min(g, g2)
-    se = math.sqrt(var) / n
-    if se == 0:
+        if g2 < 2:
+            return math.nan, g2
+        both = [f"{a}|{b}" for a, b in zip(groups, groups2, strict=True)]
+        two_way = var + var2 - _cluster_var(dev, both)[0]
+        var = two_way if two_way > 0 else max(var, var2)
+        g = min(g, g2)
+    return math.sqrt(var) / n, g
+
+
+def cluster_t(
+    values: FloatArray, groups: list[str], groups2: list[str] | None = None
+) -> tuple[float, float, int]:
+    """t-statistic of the mean with cluster-robust (CR1) standard error; (t, p, clusters)."""
+    se, g = cluster_se(values, groups, groups2)
+    if not math.isfinite(se) or se == 0:
         return math.nan, math.nan, g
     t = float(values.mean() / se)
     return t, float(2 * sps.t.sf(abs(t), df=g - 1)), g
@@ -554,14 +611,21 @@ def benjamini_hochberg(p: FloatArray) -> FloatArray:
     return q
 
 
-def deflated_sharpe(returns: FloatArray, n_trials: int, sr_trials_var: float) -> float:
+def deflated_sharpe(
+    returns: FloatArray,
+    n_trials: int,
+    sr_trials_var: float,
+    *,
+    n_eff: float | None = None,
+) -> float:
     """Deflated Sharpe ratio of per-trade returns.
 
     ``sr_trials_var`` is the cross-sectional variance of the Sharpe ratios of all trials.
+    ``n_eff`` optionally replaces ``len(returns)`` when trades overlap or cluster.
     Returns a probability in [0, 1]; NaN if there are too few observations.
     """
-    t = len(returns)
-    if t < 3 or np.std(returns) == 0:
+    t = float(len(returns) if n_eff is None else n_eff)
+    if len(returns) < 3 or t < 3 or np.std(returns) == 0:
         return math.nan
     sr = float(np.mean(returns) / np.std(returns, ddof=1))
     g3 = float(sps.skew(returns))
@@ -575,6 +639,18 @@ def deflated_sharpe(returns: FloatArray, n_trials: int, sr_trials_var: float) ->
     if denom <= 0:
         return math.nan
     return float(sps.norm.cdf((sr - sr0) * math.sqrt(t - 1) / math.sqrt(denom)))
+
+
+def _effective_n(values: FloatArray, stocks: list[str], months: list[str]) -> float:
+    """Effective sample size after two-way clustering: ``n * (se_iid / se_cluster)²``."""
+    n = len(values)
+    if n < 3:
+        return float(n)
+    se_iid = float(np.std(values, ddof=1)) / math.sqrt(n)
+    se_c, _ = cluster_se(values, stocks, months)
+    if not math.isfinite(se_c) or se_c <= 0 or se_iid <= 0:
+        return float(n)
+    return float(min(n, max(3.0, n * (se_iid / se_c) ** 2)))
 
 
 # --------------------------------------------------------------------------- walk-forward
@@ -630,11 +706,11 @@ def _trade_returns(evs: list[EventAR], horizon: int, known_before: int | None = 
 
 
 def choose_rule(train: list[EventAR], known_before: int | None = None) -> Rule | None:
-    """Pick the (direction, horizon) with the best t-statistic of net returns on ``train``.
+    """Pick the (direction, horizon) with the best clustered t-statistic of net returns.
 
-    Ranking by raw mean would favour the noisiest (longest) horizon by chance, so we rank by
-    ``mean_net / standard_error``. If no candidate has a positive past net mean, return
-    ``None`` (don't trade that year).
+    Using clustered SE on net returns (after each stock's market cost) avoids favouring longer
+    overlapping horizons whose naive i.i.d. standard errors are understated. If no candidate
+    has a positive past net mean, return ``None`` (don't trade that year).
     """
     best: tuple[float, Rule] | None = None
     for h in HORIZONS:
@@ -642,10 +718,15 @@ def choose_rule(train: list[EventAR], known_before: int | None = None) -> Rule |
         r, cost = tr.ret, tr.cost
         if len(r) < MIN_TRAIN_EVENTS:
             continue
-        se = float(np.std(r, ddof=1)) / math.sqrt(len(r))
         for d in (1, -1):
-            net = float(np.mean(d * r - cost))
-            if net <= 0 or se == 0:
+            net_r = d * r - cost
+            net = float(np.mean(net_r))
+            if net <= 0:
+                continue
+            se, _ = cluster_se(net_r, tr.stocks, tr.months)
+            if not math.isfinite(se) or se <= 0:
+                se = float(np.std(net_r, ddof=1)) / math.sqrt(len(net_r))
+            if se <= 0:
                 continue
             t = net / se
             if best is None or t > best[0]:
@@ -711,16 +792,18 @@ def _sharpe(r: FloatArray) -> float | None:
 
 
 def trial_sharpes(by_key: dict[str, list[EventAR]]) -> list[float]:
-    """Per-trade Sharpe ratio of every (signal, horizon) the walk-forward could have picked.
+    """Per-trade net Sharpe ratio of every (signal, horizon) the walk-forward could pick.
 
-    Measured on the long side. The short side of the same pair is its mirror image, not an
-    independent strategy: it counts as a trial (see ``compute_signal_stats``) but would only
-    double the spread, so it is left out of the variance.
+    Measured net of each trade's round-trip cost on the long side. The short side of the same
+    pair is its mirror image, not an independent strategy: it counts as a trial (see
+    ``compute_signal_stats``) but would only double the spread, so it is left out of the
+    variance.
     """
     out: list[float] = []
     for key in sorted(by_key):
         for h in HORIZONS:
-            sr = _sharpe(_trade_returns(by_key[key], h).ret)
+            tr = _trade_returns(by_key[key], h)
+            sr = _sharpe(tr.ret - tr.cost)
             if sr is not None:
                 out.append(sr)
     return out
@@ -841,7 +924,11 @@ def compute_signal_stats(inputs: StudyInputs) -> tuple[pl.DataFrame, pl.DataFram
     for key in sorted(by_key):
         oos, stocks, oos_months, rules = wf[key]
         last = rules[-1] if rules else None
-        dsr = deflated_sharpe(oos, n_trials, sr_var) if math.isfinite(sr_var) else math.nan
+        dsr = (
+            deflated_sharpe(oos, n_trials, sr_var, n_eff=_effective_n(oos, stocks, oos_months))
+            if math.isfinite(sr_var)
+            else math.nan
+        )
         oos_p = oos_p_value(oos, stocks, oos_months)
         extra.append(
             {

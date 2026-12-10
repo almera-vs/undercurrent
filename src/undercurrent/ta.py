@@ -67,6 +67,21 @@ def _per_segment(
     return out
 
 
+def _per_segment_many(
+    f: Callable[..., tuple[FloatArray, ...] | list[FloatArray]],
+    k: int,
+    seg: IntArray | None,
+    *arrays: FloatArray,
+) -> list[FloatArray]:
+    n = len(arrays[0])
+    outs = [np.full(n, np.nan) for _ in range(k)]
+    for s in _segments(seg, n):
+        parts = f(*(a[s] for a in arrays))
+        for out, part in zip(outs, parts, strict=True):
+            out[s] = part
+    return outs
+
+
 def _sma(x: FloatArray, n: int) -> FloatArray:
     out = np.full(len(x), np.nan)
     if len(x) < n:
@@ -138,8 +153,7 @@ def macd(
     signal: int = MACD_SIGNAL,
 ) -> tuple[FloatArray, FloatArray, FloatArray]:
     """MACD line, signal line and histogram."""
-    line = _per_segment(lambda c: _macd(c, fast, slow, signal)[0], seg, close)
-    sig = _per_segment(lambda c: _macd(c, fast, slow, signal)[1], seg, close)
+    line, sig = _per_segment_many(lambda c: _macd(c, fast, slow, signal), 2, seg, close)
     return line, sig, line - sig
 
 
@@ -162,6 +176,8 @@ def bollinger(
 
 
 def _atr(h: FloatArray, lo: FloatArray, c: FloatArray, n: int) -> FloatArray:
+    if len(c) == 0:
+        return np.full(0, np.nan)
     prev = np.concatenate([[np.nan], c[:-1]])
     tr = np.nanmax(np.vstack([h - lo, np.abs(h - prev), np.abs(lo - prev)]), axis=0)
     return _smooth(tr, n, 1.0 / n)
@@ -206,7 +222,7 @@ def fill_range(
 
 def _adx(h: FloatArray, lo: FloatArray, c: FloatArray, n: int) -> list[FloatArray]:
     out = [np.full(len(c), np.nan) for _ in range(3)]
-    if len(c) <= 2 * n:
+    if len(c) <= n:
         return out
     up, down = np.diff(h), -np.diff(lo)
     plus_dm = np.where((up > down) & (up > 0), up, 0.0)
@@ -242,11 +258,8 @@ def adx(
     smoothed TR; DX = 100 · |+DI − −DI| / (+DI + −DI); ADX is DX smoothed the same way,
     started from the mean of its first n values.
     """
-    parts = [
-        _per_segment(lambda h, lo, c, k=k: _adx(h, lo, c, n)[k], seg, high, low, close)
-        for k in range(3)
-    ]
-    return parts[0], parts[1], parts[2]
+    a, p, m = _per_segment_many(lambda h, lo, c: _adx(h, lo, c, n), 3, seg, high, low, close)
+    return a, p, m
 
 
 def bollinger_width(

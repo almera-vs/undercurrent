@@ -2,7 +2,15 @@
 {% block title %}{{ _('Stock of the week · Undercurrent') }}{% endblock %}
 {% block main %}
 {% set k = ctx.pick %}
-{% if not k or not k.ready or not k.pick %}
+{% if not k %}
+<section class="spot spot-empty">
+  <div class="spot-head">
+    <p class="eyebrow">★ {{ _('Stock of the week') }}</p>
+    <h1>{{ _('Stock of the week') }}</h1>
+    <p class="lede">{{ _('pick_unavailable') }} <a href="pipeline.html">{{ _('Pipeline status') }}</a></p>
+  </div>
+</section>
+{% elif not k.ready or not k.pick %}
 <section class="spot spot-empty">
   <div class="spot-head">
     <p class="eyebrow">★ {{ _('Stock of the week') }}</p>
@@ -10,7 +18,7 @@
     <p class="lede">{{ _('pick_not_ready') }} <a href="how.html#pick">{{ _('How it works') }}</a></p>
   </div>
 </section>
-{% if k %}{% set s = k.summary %}{% endif %}
+{% set s = k.summary %}
 {% else %}
 {% set s = k.summary %}
 {% set p = k.pick %}
@@ -119,7 +127,7 @@
 {% if k.basket and k.basket.rows %}
 <section class="panel reveal" id="basket">
   <h2>{{ term('basket', _('The basket this week')) }}</h2>
-  <p class="muted">{{ _('{k} stocks in equal parts. A stock stays until it drops out of the best {m}.', k=k.basket.max_names, m=k.basket.keep) }}</p>
+  <p class="muted">{{ _('{k} stocks in equal parts (at most {sec} per sector). A stock stays until it drops out of the best {m}.', k=k.basket.max_names, sec=k.basket.max_per_sector, m=k.basket.keep) }}</p>
   <ol class="board">
     {% for b in k.basket.rows %}
     <li class="{{ 'is-pick' if b.isin == p.isin else '' }}">

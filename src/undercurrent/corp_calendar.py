@@ -632,10 +632,11 @@ def drop_off(
 ) -> dict[str, Any]:
     """How much of the dividend the price lost on the ex-date, market move taken out.
 
-    The drop-off ratio is ``(prev_close − close − prev_close·r_WIG) / dps``: 1 means the price
-    fell by the whole dividend, 0.81 by the dividend after Poland's 19 % tax. Only dividends
-    the exchange confirmed (``agrees``) and of at least 1 % of the price, where a tick of
-    rounding cannot swamp the ratio. A 95 % bootstrap interval of the median.
+    The market-adjusted drop-off ratio is ``(prev_close·(1 + r_WIG) − close) / dps``:
+    when the market rises by ``r_WIG``, a stock that falls by the full dividend closes at
+    ``prev_close·(1 + r_WIG) − dps`` (ratio 1.0); 0.81 corresponds to Poland's 19 % dividend
+    tax. Only dividends the exchange confirmed (``agrees``) and of at least 1 % of the price,
+    where a tick of rounding cannot swamp the ratio. A 95 % bootstrap interval of the median.
     """
     ok = checked.filter(pl.col("agrees") & (pl.col("yield_") >= 0.01))
     ratios = []
@@ -643,7 +644,7 @@ def drop_off(
         wig = bench.get(r["ex_date"])
         if wig is None or r["prev_close"] is None or r["close"] is None:
             continue
-        ratios.append((r["prev_close"] - r["close"] - r["prev_close"] * wig) / r["dps"])
+        ratios.append((r["prev_close"] * (1 + wig) - r["close"]) / r["dps"])
     if len(ratios) < 10:
         return {"n": len(ratios)}
     a = np.asarray(ratios)
@@ -727,7 +728,9 @@ def run_calendar(duckdb_file: Path, work: Path, day: date) -> Path:
         ).pl()
         bench = dict(
             con.sql(
-                "select trade_date, wig_ret from benchmark_returns where wig_ret is not null"
+                "select trade_date, wig_ret from benchmark_returns "
+                "where wig_ret is not null and trade_date <= ?",
+                params=[day],
             ).fetchall()
         )
     finally:

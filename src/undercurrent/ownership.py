@@ -622,9 +622,16 @@ def register(obs: pl.DataFrame, day: date) -> pl.DataFrame:
         & (pl.col("direction") == "down")
         & (pl.col("threshold") == MIN_STAKE)
     )
+    # If a holder previously fell below 5 % and later re-entered via an attachment-only notice
+    # (pct_last is null), do not display their stale sub-5 % stake as their current holding.
+    reentered = pl.col("pct_last").is_null() & (pl.col("pct") < MIN_STAKE)
     return (
         last.filter(~gone)
-        .with_columns(stale=(pl.lit(day) - pl.col("as_of")).dt.total_days() > STALE_DAYS)
+        .with_columns(
+            pct=pl.when(reentered).then(None).otherwise(pl.col("pct")),
+            pct_as_of=pl.when(reentered).then(None).otherwise(pl.col("pct_as_of")),
+            stale=(pl.lit(day) - pl.col("as_of")).dt.total_days() > STALE_DAYS,
+        )
         .sort(["isin", pl.col("pct").fill_null(-1)], descending=[False, True])
     )
 

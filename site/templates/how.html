@@ -84,7 +84,12 @@
   <h2>{{ _('Stock of the week') }}</h2>
   {{ item('model', 'How the model chooses', ['pick_lede', 'why_note']) }}
   {% call item('backtest', 'Tested on weeks it had not seen', ['g_live', 'live_note']) %}
-    {% if s and s.oos_weeks %}<p>{{ _('backtest_note', weeks=s.oos_weeks, start=s.oos_start, end=s.oos_end, mean=s.mean_net|pct2, p=s.p_value|qval, switches=s.switches, ic=s.ic_mean|decimal(2), t=s.ic_t|decimal(1), mom=s.momentum_total_net|pct) }}</p>{% endif %}
+    {% if s and s.oos_weeks %}
+      {% set m_mean = s.basket_mean_net if s.basket_weeks else s.mean_net %}
+      {% set m_p = s.basket_p_value if s.basket_weeks else s.p_value %}
+      {% set m_weeks = s.basket_weeks if s.basket_weeks else s.oos_weeks %}
+      <p>{{ _('backtest_note', weeks=m_weeks, start=s.oos_start, end=s.oos_end, mean=m_mean|pct2, p=m_p|qval, switches=s.switches, ic=s.ic_mean|decimal(2), t=s.ic_t|decimal(1), mom=s.momentum_total_net|pct) }}</p>
+    {% endif %}
   {% endcall %}
   {% call item('ridge', 'Ridge regression', ['g_ridge', 'g_ic']) %}
     {% if s and s.train_start %}<p>{{ _('model_note', start=s.train_start, end=s.train_end, n=s.train_weeks, p=s.penalty|num) }}</p>{% endif %}

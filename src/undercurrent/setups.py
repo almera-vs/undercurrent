@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 FloatArray = npt.NDArray[np.float64]
 
 REFRACTORY = 20
+MAX_STOCK_GAP = 5  # a stock absent for more than this many sessions starts a new TA segment
 SQUEEZE_SESSIONS = 126  # six months: the Bollinger width at its lowest of these is a squeeze
 SLOPE_SESSIONS = 10  # an average "rises" when it is above its value this many sessions ago
 SETUPS = (
@@ -173,15 +174,49 @@ def triggers(
     return out
 
 
-def _refractory(hit: npt.NDArray[np.bool_], gap: int = REFRACTORY) -> list[int]:
+def _refractory(
+    hit: npt.NDArray[np.bool_],
+    gap: int = REFRACTORY,
+    pos: npt.NDArray[np.int64] | None = None,
+) -> list[int]:
     out: list[int] = []
     for i in np.nonzero(hit)[0].tolist():
-        if not out or i - out[-1] >= gap:
+        if not out:
             out.append(i)
+        else:
+            dist = int(pos[i] - pos[out[-1]]) if pos is not None else i - out[-1]
+            if dist >= gap:
+                out.append(i)
     return out
 
 
-def setup_events(prices: pl.DataFrame, segment: dict[date, int]) -> pl.DataFrame:
+def _stock_segments(
+    dates: list[date],
+    segment: dict[date, int],
+    cal_pos: dict[date, int] | None = None,
+    quarantined: npt.NDArray[np.bool_] | None = None,
+) -> npt.NDArray[np.int64]:
+    """Per-stock TA segments: break at calendar holes, quarantined jumps, and long suspensions."""
+    n = len(dates)
+    if not n:
+        return np.zeros(0, dtype=np.int64)
+    cal_seg = np.array([segment.get(d, -1) for d in dates], dtype=np.int64)
+    breaks = np.zeros(n, dtype=bool)
+    if n > 1:
+        breaks[1:] |= cal_seg[1:] != cal_seg[:-1]
+        if cal_pos is not None:
+            p = np.array([cal_pos.get(d, -1) for d in dates], dtype=np.int64)
+            breaks[1:] |= (p[1:] - p[:-1]) > MAX_STOCK_GAP
+    if quarantined is not None:
+        breaks |= quarantined
+    return np.cumsum(breaks.astype(np.int64))
+
+
+def setup_events(
+    prices: pl.DataFrame,
+    segment: dict[date, int],
+    cal_pos: dict[date, int] | None = None,
+) -> pl.DataFrame:
     """Every setup event in ``prices``, as study events (signal type ``setup``).
 
     ``prices``: isin, trade_date, market, close, adj_close, high, low, value_pln, known_at;
@@ -189,9 +224,16 @@ def setup_events(prices: pl.DataFrame, segment: dict[date, int]) -> pl.DataFrame
     every hole in the lake).
     """
     rows: list[dict[str, object]] = []
+    has_quar = "quarantined" in prices.columns
     for (isin,), g in prices.sort(["isin", "trade_date"]).group_by(["isin"], maintain_order=True):
         dates = g["trade_date"].to_list()
-        seg = np.array([segment.get(d, -1) for d in dates], dtype=np.int64)
+        quar = g["quarantined"].fill_null(False).to_numpy().astype(bool) if has_quar else None
+        seg = _stock_segments(dates, segment, cal_pos, quar)
+        pos = (
+            np.array([cal_pos.get(d, i) for i, d in enumerate(dates)], dtype=np.int64)
+            if cal_pos is not None
+            else None
+        )
         c = g["close"].to_numpy().astype(np.float64)
         f = g["adj_close"].to_numpy().astype(np.float64) / c
         f = np.where(np.isfinite(f) & (f > 0), f, 1.0)
@@ -201,7 +243,7 @@ def setup_events(prices: pl.DataFrame, segment: dict[date, int]) -> pl.DataFrame
         known = g["known_at"].to_list()
         market = g["market"].to_list()
         for k, hit in triggers(h, lo, c * f, tv, seg).items():
-            for i in _refractory(hit):
+            for i in _refractory(hit, pos=pos):
                 rows.append(
                     {
                         "report_id": f"setup:{k}:{isin}:{dates[i]:%Y%m%d}",
@@ -241,7 +283,8 @@ def run_setups(duckdb_file: Path, work: Path, day: date, data_dir: Path | None =
     con = duckdb.connect(str(duckdb_file))
     try:
         prices = con.sql(
-            "select a.isin, a.trade_date, a.market, a.close, a.adj_close, p.high, p.low, "
+            "select a.isin, a.trade_date, a.market, a.close, a.adj_close, "
+            "coalesce(a.quarantined, false) as quarantined, p.high, p.low, "
             "a.value_pln, a.known_at from adjusted_prices a "
             "left join prices_daily p using (isin, trade_date) "
             "where a.trade_date <= ?",
@@ -256,20 +299,35 @@ def run_setups(duckdb_file: Path, work: Path, day: date, data_dir: Path | None =
         con.close()
     base = study.load_inputs(duckdb_file, as_of)
     seg = np.cumsum([bool(h) for _, h in holes]).tolist()
-    events = setup_events(prices, {d: int(k) for (d, _), k in zip(holes, seg, strict=True)})
+    seg_map = {d: int(k) for (d, _), k in zip(holes, seg, strict=True)}
+    cal_pos = {d: i for i, (d, _) in enumerate(holes)}
+    events = setup_events(prices, seg_map, cal_pos=cal_pos)
     if facts is not None and facts.height:
         sectors: dict[str, tuple[int | None, str | None]] = {}
-        gpw = indicators.latest(data_dir, day) if data_dir is not None else None
-        if gpw is not None:
-            sectors = {
-                r["isin"]: (r["sector_code"], r["sector"]) for r in gpw.iter_rows(named=True)
-            }
+        sector_hist: dict[str, list[tuple[date, int | None, str | None]]] | None = None
+        if data_dir is not None:
+            ind_all = lake.read_table(data_dir, "bronze", indicators.TABLE)
+            if ind_all is not None and ind_all.height:
+                ind_cut = ind_all.filter(pl.col("trade_date") <= day).sort(["isin", "trade_date"])
+                sector_hist = {}
+                for r in ind_cut.select("isin", "trade_date", "sector_code", "sector").iter_rows(
+                    named=True
+                ):
+                    sector_hist.setdefault(r["isin"], []).append(
+                        (r["trade_date"], r["sector_code"], r["sector"])
+                    )
+                    sectors[r["isin"]] = (r["sector_code"], r["sector"])
         main = prices.filter(pl.col("market") == "GPW").select(
             "isin", "trade_date", "close", "known_at", "market"
         )
         cal = [d for d, _ in holes if d <= day]
         events = pl.concat(
-            [events, valuation.history_events(main, esef.statements(facts), sectors, cal)]
+            [
+                events,
+                valuation.history_events(
+                    main, esef.statements(facts), sectors, cal, sector_history=sector_hist
+                ),
+            ]
         )
     inputs = study.cut_inputs(events, base.returns, base.benchmark, as_of)
     stats, paths = study.compute_signal_stats(inputs)

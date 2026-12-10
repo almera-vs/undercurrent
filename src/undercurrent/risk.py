@@ -92,29 +92,49 @@ def kupiec(n: int, x: int, p: float) -> float | None:
     return float(sps.chi2.sf(max(lr, 0.0), 1))
 
 
-def standardised(ret: FloatArray, sigma: FloatArray) -> FloatArray:
+def standardised(
+    ret: FloatArray,
+    sigma: FloatArray,
+    seg: npt.NDArray[np.int64] | None = None,
+    pos: npt.NDArray[np.int64] | None = None,
+) -> FloatArray:
     """Each session's return over the σ forecast the evening before (NaN where unknown)."""
     z = np.full(len(ret), np.nan)
     if len(ret) > 1:
         prev = sigma[:-1]
+        linked = np.ones(len(ret) - 1, dtype=bool)
+        if seg is not None:
+            linked &= seg[1:] == seg[:-1]
+        if pos is not None:
+            linked &= pos[1:] == pos[:-1] + 1
         with np.errstate(invalid="ignore", divide="ignore"):
-            z[1:] = np.where(prev > 0, ret[1:] / prev, np.nan)
+            z[1:] = np.where(linked & (prev > 0), ret[1:] / prev, np.nan)
     return z
 
 
 def profile(
-    ret: FloatArray, sigma: FloatArray, adj_close: FloatArray, seg: npt.NDArray[np.int64]
+    ret: FloatArray,
+    sigma: FloatArray,
+    adj_close: FloatArray,
+    seg: npt.NDArray[np.int64],
+    pos: npt.NDArray[np.int64] | None = None,
 ) -> dict[str, Any] | None:
     """The risk figures for the last session of one stock (None without a σ forecast).
 
     ``ret``: daily returns (NaN where none), ``sigma``: the market state's one-session σ
     forecast known at each session's close, ``adj_close``, ``seg``: calendar segments.
+    ``pos`` (optional): calendar session indices, so non-consecutive stock rows are not paired.
     """
     if not len(sigma) or not math.isfinite(sigma[-1]) or sigma[-1] <= 0:
         return None
-    z = standardised(ret, sigma)
+    in_seg = seg == seg[-1]
+    ret_s = ret[in_seg]
+    sig_s = sigma[in_seg]
+    c = adj_close[in_seg]
+    pos_s = pos[in_seg] if pos is not None else None
+    z = standardised(ret_s, sig_s, pos=pos_s)
     nu = fit_nu(z[-FIT_SESSIONS:])
-    s = float(sigma[-1])
+    s = float(sig_s[-1])
     out: dict[str, Any] = {
         "nu": nu,
         "sigma": s,
@@ -123,10 +143,13 @@ def profile(
         "es975": s * shortfall(ES_LEVEL, nu),
     }
 
-    # the backtest year, with ν from the sessions before it
+    # the backtest year, with ν from the sessions before it (inside the same segment)
     bt_nu = fit_nu(z[-BACKTEST - FIT_SESSIONS : -BACKTEST]) if len(z) > BACKTEST else None
-    prev_sigma = np.concatenate([[np.nan], sigma[:-1]])
-    r, ps = ret[-BACKTEST:], prev_sigma[-BACKTEST:]
+    prev_sigma = np.concatenate([[np.nan], sig_s[:-1]])
+    if pos_s is not None and len(pos_s) > 1:
+        gap = np.concatenate([[True], pos_s[1:] != pos_s[:-1] + 1])
+        prev_sigma = np.where(gap, np.nan, prev_sigma)
+    r, ps = ret_s[-BACKTEST:], prev_sigma[-BACKTEST:]
     ok = np.isfinite(r) & np.isfinite(ps) & (ps > 0)
     n = int(ok.sum())
     bt: dict[str, Any] = {"n": n, "nu": bt_nu}
@@ -137,14 +160,12 @@ def profile(
         bt[f"p{key}"] = kupiec(n, x, 1 - level) if n >= MIN_FIT else None
     out["backtest"] = bt
 
-    in_seg = seg == seg[-1]
-    c = adj_close[in_seg]
     out["drawdown"] = float(c[-1] / np.max(c) - 1.0) if len(c) else None
     year = c[-BACKTEST:]
     out["max_drawdown_year"] = (
         float(np.min(year / np.maximum.accumulate(year) - 1.0)) if len(year) else None
     )
-    sig_year = sigma[-BACKTEST:]
+    sig_year = sig_s[-BACKTEST:]
     sig_year = sig_year[np.isfinite(sig_year)]
     out["vol_percentile"] = float(np.mean(sig_year <= s)) if len(sig_year) >= MIN_FIT else None
     return out
