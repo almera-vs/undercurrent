@@ -113,7 +113,7 @@ def companies(duckdb_file: Path, symbols: pl.DataFrame | None) -> dict[str, comm
     """Every listed company's names, with the portal names already resolved."""
     import duckdb
 
-    con = duckdb.connect(str(duckdb_file), read_only=True)
+    con = duckdb.connect(str(duckdb_file))  # one config per process (same as every other reader)
     try:
         short = con.sql(
             "select isin, arg_max(name, trade_date) as name from ("
@@ -363,7 +363,7 @@ def filings(duckdb_file: Path, isins: Iterable[str], since: datetime) -> pl.Data
     """The movers' ESPI/EBI filings known since ``since``."""
     import duckdb
 
-    con = duckdb.connect(str(duckdb_file), read_only=True)
+    con = duckdb.connect(str(duckdb_file))  # one config per process (same as every other reader)
     try:
         df: pl.DataFrame = con.sql(
             "select report_id, listed_isin as isin, system, kind, signal_type, subtype, title,"

@@ -1136,7 +1136,7 @@ def load_companies(duckdb_file: Path, store: Store) -> dict[str, CompanyInfo]:
     """Short names (latest GPW or NewConnect price row), issuer names and portal names."""
     import duckdb
 
-    con = duckdb.connect(str(duckdb_file), read_only=True)
+    con = duckdb.connect(str(duckdb_file))  # one config per process (same as every other reader)
     try:
         short = con.sql(
             "select isin, arg_max(name, trade_date) as name from ("
@@ -1170,7 +1170,7 @@ def load_events(duckdb_file: Path) -> pl.DataFrame:
     """
     import duckdb
 
-    con = duckdb.connect(str(duckdb_file), read_only=True)
+    con = duckdb.connect(str(duckdb_file))  # one config per process (same as every other reader)
     try:
         df: pl.DataFrame = con.sql(
             "select report_id, listed_isin as isin, title, source_url, known_at, kind,"
