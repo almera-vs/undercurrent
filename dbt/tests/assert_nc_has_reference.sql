@@ -6,4 +6,4 @@ select trade_date, count(*) as total_rows
 from {{ ref('prices_daily') }}
 where market = 'NC'
 group by trade_date
-having count_if(reference > 0) = 0
+having sum(case when reference > 0 then 1 else 0 end) = 0
