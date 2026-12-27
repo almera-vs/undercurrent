@@ -8,6 +8,7 @@ source, throttled by :class:`~undercurrent.fetch.PoliteClient`.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 
@@ -97,6 +98,24 @@ def to_markdown(results: list[ProbeResult]) -> str:
             f"| {r.size} | {r.content_type} | {r.note[:80]} |"
         )
     return "\n".join(lines)
+
+
+REQUIRED_SOURCES = frozenset(
+    {
+        "espi_list_gpw",
+        "espi_list_nc",
+        "espi_detail_gpw",
+        "espi_detail_nc",
+        "gpw_shares_xls",
+        "gpw_indices_html",
+        "newconnect_daily",
+    }
+)
+
+
+def failed_required(results: Sequence[ProbeResult]) -> list[str]:
+    """Names of core pipeline endpoints that failed or were bot-blocked."""
+    return [r.name for r in results if r.name in REQUIRED_SOURCES and (not r.ok or r.blocked)]
 
 
 def to_json(results: list[ProbeResult]) -> str:

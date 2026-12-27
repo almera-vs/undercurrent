@@ -39,7 +39,9 @@ jobs:
       - name: read new filings
         run: uv run undercurrent --data-dir data esef --max "${{ inputs.max }}"
       - name: lake size check
+        id: lake
+        if: ${{ !cancelled() }}
         run: uv run undercurrent --data-dir data check-lake --max-mb 900
       - name: commit
-        if: always()
+        if: ${{ !cancelled() && steps.lake.outcome != 'failure' }}
         run: scripts/commit_data.sh "esef fundamentals $(date -u +%F)"

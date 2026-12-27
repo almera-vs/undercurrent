@@ -143,8 +143,12 @@ def profile(
         "es975": s * shortfall(ES_LEVEL, nu),
     }
 
-    # the backtest year, with ν from the sessions before it (inside the same segment)
+    # the backtest year, with ν from the sessions before it (inside the same segment).
+    # Suppress Kupiec p-values when today's VaR uses Student-t (nu is not None) but pre-backtest
+    # history is too short to fit an out-of-sample Student-t (bt_nu is None), so a Gaussian
+    # backtest never validates a Student-t risk model.
     bt_nu = fit_nu(z[-BACKTEST - FIT_SESSIONS : -BACKTEST]) if len(z) > BACKTEST else None
+    same_family = (nu is None) == (bt_nu is None)
     prev_sigma = np.concatenate([[np.nan], sig_s[:-1]])
     if pos_s is not None and len(pos_s) > 1:
         gap = np.concatenate([[True], pos_s[1:] != pos_s[:-1] + 1])
@@ -157,13 +161,19 @@ def profile(
         x = int(np.sum(r[ok] < ps[ok] * quantile(1 - level, bt_nu)))
         key = f"{round(level * 100)}"
         bt[f"x{key}"] = x
-        bt[f"p{key}"] = kupiec(n, x, 1 - level) if n >= MIN_FIT else None
+        bt[f"p{key}"] = kupiec(n, x, 1 - level) if (n >= MIN_FIT and same_family) else None
     out["backtest"] = bt
 
-    out["drawdown"] = float(c[-1] / np.max(c) - 1.0) if len(c) else None
+    c_fin = c[np.isfinite(c) & (c > 0)]
+    out["drawdown"] = (
+        float(c[-1] / np.max(c_fin) - 1.0)
+        if len(c_fin) and math.isfinite(c[-1]) and c[-1] > 0
+        else None
+    )
     year = c[-BACKTEST:]
+    year_fin = year[np.isfinite(year) & (year > 0)]
     out["max_drawdown_year"] = (
-        float(np.min(year / np.maximum.accumulate(year) - 1.0)) if len(year) else None
+        float(np.min(year_fin / np.maximum.accumulate(year_fin) - 1.0)) if len(year_fin) else None
     )
     sig_year = sig_s[-BACKTEST:]
     sig_year = sig_year[np.isfinite(sig_year)]

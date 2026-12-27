@@ -179,7 +179,18 @@ def build_grid(inputs: StateInputs) -> Grid:
     ca[rows, cols] = p["ca"].to_numpy().astype(bool)
     rv = np.full(shape, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
-        good = (op > 0) & (hi > 0) & (lo > 0) & (cl > 0) & (vo > 0) & (hi >= lo)
+        good = (
+            (op > 0)
+            & (hi > 0)
+            & (lo > 0)
+            & (cl > 0)
+            & (vo > 0)
+            & (hi >= lo)
+            & (lo <= op)
+            & (op <= hi)
+            & (lo <= cl)
+            & (cl <= hi)
+        )
 
         def lg(x: FloatArray) -> FloatArray:
             return np.asarray(np.log(np.where(good, x, 1.0)), dtype=np.float64)

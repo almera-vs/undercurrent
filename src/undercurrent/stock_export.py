@@ -25,6 +25,7 @@ for the latest ``TITLED_EVENTS`` only (the page lists those; older markers keep 
 
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import math
@@ -95,12 +96,69 @@ def _price(x: Any) -> float | None:
     return round(float(x), 4)
 
 
+def _sanitize_stale_gpw(
+    g: dict[str, Any] | None,
+    day: date,
+    series: tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]] | None,
+) -> dict[str, Any] | None:
+    """Drop stale GPW share counts if a split or quarantined jump followed ``g['trade_date']``."""
+    if g is None or series is None:
+        return g
+    g_day = g.get("trade_date")
+    if not isinstance(g_day, date) or g_day >= day:
+        return g
+    dates, f, quar, seg_at_pos = series
+    j_g = bisect.bisect_right(dates, g_day) - 1
+    if j_g < 0 or not len(f):
+        return g
+    split_crossed = (
+        seg_at_pos[j_g] != seg_at_pos[-1]
+        or bool(quar[j_g + 1 :].any())
+        or (f[j_g] > 0 and f[-1] > 0 and abs(math.log(f[-1] / f[j_g])) > math.log(1.35))
+    )
+    if split_crossed:
+        return {**g, "shares": None, "market_value_pln": None}
+    return g
+
+
+def _split_adjusted_ey(
+    fu: dict[str, Any] | None,
+    dates: list[date],
+    c: FloatArray,
+    adj: FloatArray,
+    quar: npt.NDArray[np.bool_],
+    seg_at_pos: npt.NDArray[np.int64],
+) -> float | None:
+    """Annual report EPS over today's close, split-adjusted since fiscal year end."""
+    if fu is None or fu.get("eps_pln") is None or not len(c) or not (c[-1] > 0):
+        return None
+    eps = float(fu["eps_pln"])
+    j_fy = bisect.bisect_right(dates, fu["fiscal_year_end"]) - 1
+    ratio = 1.0
+    if j_fy >= 0:
+        if bool(quar[j_fy + 1 :].any()) or seg_at_pos[j_fy] != seg_at_pos[-1]:
+            return None
+        if (
+            math.isfinite(adj[j_fy])
+            and math.isfinite(c[j_fy])
+            and c[j_fy] > 0
+            and math.isfinite(adj[-1])
+            and adj[-1] > 0
+        ):
+            ratio = (adj[j_fy] / c[j_fy]) / (adj[-1] / c[-1])
+    return _r(eps * ratio / c[-1])
+
+
 def _add_valuation(
     tool: ToolData,
     closes: dict[str, float],
     facts: pl.DataFrame | None,
     gpw: pl.DataFrame | None,
     day: date,
+    price_factors: dict[
+        str, tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]
+    ]
+    | None = None,
 ) -> None:
     """Valuation of every listed main-market stock (``valuation.py``).
 
@@ -119,7 +177,9 @@ def _add_valuation(
         if rep is not None and rep["currency"] != "PLN":
             rep = None  # a report in euros against a price in złoty: not without FX rates
         last = valuation.last_report(reports.get(isin, []), day)
-        g = table.get(isin)
+        g = _sanitize_stale_gpw(
+            table.get(isin), day, price_factors.get(isin) if price_factors else None
+        )
         y = valuation.yields(close, g, rep)
         rows.append(
             {
@@ -246,7 +306,12 @@ def slugify(ticker: str | None, isin: str, taken: set[str]) -> str:
 
 
 def _excess(
-    adj: FloatArray, pos: npt.NDArray[np.int64], wig: FloatArray, seg: npt.NDArray[np.int64], k: int
+    adj: FloatArray,
+    pos: npt.NDArray[np.int64],
+    wig: FloatArray,
+    seg: npt.NDArray[np.int64],
+    k: int,
+    quar: npt.NDArray[np.bool_] | None = None,
 ) -> float | None:
     """Stock minus WIG, compounded, over the last ``k`` calendar sessions (same segment)."""
     p = int(pos[-1])
@@ -255,6 +320,8 @@ def _excess(
         return None
     j = int(np.searchsorted(pos, q, side="right")) - 1  # the stock's last close at or before q
     if j < 0 or seg[pos[j]] != seg[p]:
+        return None
+    if quar is not None and bool(quar[j + 1 :].any()):
         return None
     return float(adj[-1] / adj[j] - wig[p] / wig[q])
 
@@ -301,9 +368,20 @@ def _read(work: Path, day: date) -> dict[str, Any]:
             "(partition by upper(name), trade_date order by ingested_at desc) = 1",
             params=[day],
         ).pl()
+        ev_cols = {
+            r[0]
+            for r in con.sql(
+                "select column_name from information_schema.columns where table_name = 'events'"
+            ).fetchall()
+        }
+        ccy_expr = (
+            "insider_currency"
+            if "insider_currency" in ev_cols
+            else "cast(null as varchar) as insider_currency"
+        )
         events = con.sql(
-            "select report_id, isin, event_date, signal_type, subtype, insider_side, "
-            "insider_value, title from events "
+            f"select report_id, isin, event_date, signal_type, subtype, insider_side, "
+            f"insider_value, {ccy_expr}, title from events "
             "where isin is not null and event_date is not null and event_date <= ? "
             "order by isin, event_date, report_id",
             params=[day],
@@ -479,6 +557,9 @@ def build(
     names = dict(zip(src["names"]["isin"].to_list(), src["names"]["name"].to_list(), strict=True))
     fund = _fundamentals(src["facts"], day)
     val_in: dict[str, float] = {}  # listed main-market stocks: last close
+    val_factors: dict[
+        str, tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]
+    ] = {}
     breadth = _Breadth(n_cal)
     taken: set[str] = set()
     last_pos = n_cal - 1
@@ -567,6 +648,7 @@ def build(
                     r["signal_type"] == "insider_tx"
                     and p > last_pos - INSIDER_WINDOW
                     and r["insider_value"] is not None
+                    and (r.get("insider_currency") or "PLN").upper() == "PLN"
                 ):
                     sign = {"buy": 1.0, "sell": -1.0}.get(r["insider_side"] or "", 0.0)
                     insider_net += sign * float(r["insider_value"])
@@ -578,6 +660,8 @@ def build(
             tool.risk[isin] = rk
         fc = forecast.get(isin)
         fu = fund.get(isin)
+        seg_at_pos = seg[pos]
+        ey_adj = _split_adjusted_ey(fu, dates, c, adj, quar, seg_at_pos)
         tier = last_state.get("liquidity_tier")
         meta = {
             "isin": isin,
@@ -632,9 +716,7 @@ def build(
                 if fu is None
                 else {
                     "fiscal_year_end": fu["fiscal_year_end"].isoformat(),
-                    "earnings_yield": (
-                        _r(fu["eps_pln"] / c[-1]) if fu["eps_pln"] is not None else None
-                    ),
+                    "earnings_yield": ey_adj,
                     "profitability": _r(fu["profitability"]),
                     "asset_growth": _r(fu["asset_growth"]),
                     "accruals": _r(fu["accruals"]),
@@ -653,6 +735,7 @@ def build(
         presets = [k for k, v in setups.PRESET_SETUP.items() if v in in_state and in_state[v][-1]]
         if market == "GPW":
             val_in[isin] = float(c[-1])
+            val_factors[isin] = (dates, f, quar, seg_at_pos)
         rvol = ta.relative(tv, ta.RVOL_N, sseg)[-1]
         adx = ta.adx(ind["h"], ind["l"], adj, ta.ADX_N, sseg)[0][-1]
         tool.screener.append(
@@ -660,7 +743,7 @@ def build(
                 **meta,
                 "close": _price(c[-1]),
                 "ret": _r(day_ret),
-                **{f"x{k}": _r(_excess(adj, pos, wig, seg, k)) for k in WINDOWS},
+                **{f"x{k}": _r(_excess(adj, pos, wig, seg, k, quar)) for k in WINDOWS},
                 "rsi": _r(ind["rsi"][-1], 3),
                 "d50": _r(adj[-1] / ind["sma50"][-1] - 1),
                 "d200": _r(adj[-1] / ind["sma200"][-1] - 1),
@@ -678,7 +761,7 @@ def build(
                 "insider_net": _r(insider_net) if insider_net else None,
                 "fc": _r(fc.get("expected")) if fc else None,
                 "fc_rank": fc.get("rank") if fc else None,
-                "ey": (_r(fu["eps_pln"] / c[-1]) if fu and fu["eps_pln"] is not None else None),
+                "ey": ey_adj,
                 "prof": _r(fu["profitability"]) if fu else None,
                 "ag": _r(fu["asset_growth"]) if fu else None,
                 "acc": _r(fu["accruals"]) if fu else None,
@@ -692,7 +775,7 @@ def build(
             }
         )
 
-    _add_valuation(tool, val_in, src["facts"], indicators, day)
+    _add_valuation(tool, val_in, src["facts"], indicators, day, val_factors)
     tool.market = _market_summary(tool, cal, idx_close, regime, seg)
     tool.market["sectors"] = sectors.rotation(
         sectors.sector_closes(src["sectors"], idx, n_cal), wig, seg

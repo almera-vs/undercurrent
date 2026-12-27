@@ -13,6 +13,7 @@ date (for example a report published after the nightly cut-off) writes the next
 from __future__ import annotations
 
 import logging
+import os
 from datetime import date
 from pathlib import Path
 
@@ -96,9 +97,15 @@ def read_table(root: Path, layer: str, table: str) -> pl.DataFrame | None:
 
 
 def write_frame(df: pl.DataFrame, path: Path) -> None:
-    """Write ``df`` with the lake's fixed Parquet settings."""
+    """Write ``df`` atomically with the lake's fixed Parquet settings."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    df.write_parquet(path, **_PARQUET_KW)  # type: ignore[arg-type]
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        df.write_parquet(tmp, **_PARQUET_KW)  # type: ignore[arg-type]
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def append_partition(

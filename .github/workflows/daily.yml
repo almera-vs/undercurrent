@@ -91,7 +91,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: |
-          flags=""
+          flags="--no-send"
           if [ "$WAIT_NC" != "true" ]; then flags="$flags --no-wait-nc"; fi
           if [ "$SEND" != "true" ]; then
             unset TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
@@ -99,11 +99,20 @@ jobs:
           uv run undercurrent --data-dir data run --date "$DATE" $flags
       - name: lake size check
         id: lake
+        if: ${{ !cancelled() }}
         run: uv run undercurrent --data-dir data check-lake --max-mb 900
       - name: commit data
         id: commit_data
-        if: always()
+        if: ${{ !cancelled() && steps.lake.outcome != 'failure' }}
         run: scripts/commit_data.sh "daily ${DATE} (run ${{ github.run_id }})"
+      - name: send Telegram digest
+        id: send_digest
+        if: ${{ success() && (github.event_name == 'schedule' || inputs.send) }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: uv run undercurrent --data-dir data send-digest --date "$DATE"
       - name: commit digest archive to main (keeps scheduled workflows alive)
         id: digest
         if: success()
@@ -141,20 +150,17 @@ jobs:
             ${{ steps.run.outcome == 'failure' && 'undercurrent run'
             || steps.lake.outcome == 'failure' && 'lake size check'
             || steps.commit_data.outcome == 'failure' && 'commit data'
+            || steps.send_digest.outcome == 'failure' && 'send Telegram digest'
             || steps.digest.outcome == 'failure' && 'commit digest archive'
             || steps.pages.outcome == 'failure' && 'upload pages'
             || 'setup' }}
         run: |
           uv run undercurrent --data-dir data alert "$MSG" --run-date "$DATE" --failed-step "$FAILED" \
-            || uv run undercurrent --data-dir data alert "$MSG" \
-            || true
+            || uv run undercurrent --data-dir data alert "$MSG"
 
   deploy:
     needs: run
     runs-on: ubuntu-latest
-    # GitHub Pages must be enabled (Settings → Pages → Source: GitHub Actions). Free only
-    # for public repos; until then this job fails without affecting the digest.
-    continue-on-error: true
     permissions:
       pages: write
       id-token: write

@@ -214,6 +214,7 @@ class InsiderFields:
     volume: float | None = None
     avg_price: float | None = None
     value: float | None = None
+    currency: str | None = None
     trade_date: date | None = None
     venue: str | None = None
     pct_free_float: float | None = None  # needs free-float data we don't have: always None
@@ -265,6 +266,8 @@ def extract_insider_fields(title: str | None, body: str | None) -> InsiderFields
         f.avg_price = parse_pl_number(m.group("p"))
     if (m := _VALUE.search(norm)) is not None:
         f.value = parse_pl_number(m.group("v"))
+    if f.avg_price is not None or f.value is not None:
+        f.currency = "PLN"
     if f.volume is None and f.avg_price is None and f.value is None:
         f.notes.append("volume/price/value not in text")
     # Only the body: titles often start with "Transakcje …" and would anchor on the
@@ -292,6 +295,7 @@ SILVER_COLUMNS: dict[str, Any] = {
     "insider_volume": pl.Float64,
     "insider_avg_price": pl.Float64,
     "insider_value": pl.Float64,
+    "insider_currency": pl.String,
     "insider_trade_date": pl.Date,
     "insider_venue": pl.String,
     "insider_pct_free_float": pl.Float64,
@@ -348,6 +352,7 @@ def apply_forms(row: dict[str, Any], form_rows: list[dict[str, Any]], isin: str 
         "insider_volume": s["form_volume"],
         "insider_avg_price": s["form_avg_price"],
         "insider_value": s["form_value"],
+        "insider_currency": s["form_currency"],
         "insider_trade_date": s["form_trade_date"],
         "insider_venue": s["form_venue"],
     }

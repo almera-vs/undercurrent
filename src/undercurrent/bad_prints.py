@@ -62,12 +62,15 @@ order by print_date, isin
 
 _JUMPS = f"""
 select isin, ticker, trade_date, prev_close, close, adj_ret_since_prev, volume, factor_source,
-       override_action as settled_as
+       coalesce(quarantined, false) as quarantined, override_action as settled_as
 from adjusted_prices
 where abs(adj_ret_since_prev) > {JUMP}
   and (
       coalesce(volume, 0) = 0
-      or (factor_source = 'exchange_reference' and adj_ret is not null)
+      or (
+          factor_source = 'exchange_reference'
+          and (adj_ret is not null or coalesce(quarantined, false))
+      )
   )
   {{settled}}
 order by trade_date, isin
@@ -191,6 +194,8 @@ def find_cases(con: duckdb.DuckDBPyConnection, *, include_settled: bool = False)
         why = (
             "no trades that session"
             if not (r["volume"] or 0)
+            else "quarantined on an ex-date without an override"
+            if r["quarantined"]
             else "on an ex-date, yet the return is used"
         )
         cases.append(

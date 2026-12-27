@@ -61,8 +61,23 @@ SCHEMA: dict[str, Any] = {
     "source_url": pl.String,
 }
 _ROW = re.compile(r"<tr>(.*?)</tr>", re.S)
+_HEAD_CELL = re.compile(r"<th[^>]*>(.*?)</th>", re.S)
 _CELL = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
 _TITLE = re.compile(r'title="([^"]*)"')
+_EXPECTED_HEADERS = (
+    "lp",
+    "kod",
+    "nazwa",
+    "sektor",
+    "liczba",
+    "rynkowa",
+    "księgowa",
+    "data",
+    "typ",
+    "c/wk",
+    "c/z",
+    "dywidendy",
+)
 
 
 def _text(cell: str) -> str:
@@ -96,6 +111,17 @@ def parse(page: str, day: date, known_at: datetime) -> pl.DataFrame:
         body_end = page.find("</tbody>", body_start)
         if body_start < 0 or body_end < 0:
             continue
+        head_start = page.find("<thead>", i, body_start)
+        head_end = page.find("</thead>", head_start, body_start) if head_start >= 0 else -1
+        if head_start < 0 or head_end < 0:
+            raise ValueError(f"GPW indicators table {table_id} missing <thead> (layout changed?)")
+        headers = [_text(h).lower() for h in _HEAD_CELL.findall(page[head_start:head_end])]
+        if len(headers) < len(_EXPECTED_HEADERS) or not all(
+            exp in headers[idx] for idx, exp in enumerate(_EXPECTED_HEADERS)
+        ):
+            raise ValueError(
+                f"GPW indicators table {table_id} headers changed (layout changed?): {headers}"
+            )
         for raw in _ROW.findall(page[body_start:body_end]):
             cells = _CELL.findall(raw)
             if len(cells) < 12:
@@ -145,6 +171,15 @@ def ingest(client: PoliteClient, root: Path, day: date, *, now: datetime | None 
     df = parse(res.text(), day, now)
     if df.height == 0:
         raise ValueError("the GPW indicators page has no company rows (layout changed?)")
+    if set(df["listing"].to_list()) != set(TABLES.values()):
+        raise ValueError(
+            "the GPW indicators page is missing domestic or foreign rows (layout changed?)"
+        )
+    shares_ratio = float(df["shares"].is_not_null().mean())  # type: ignore[arg-type]
+    if shares_ratio < 0.8:
+        raise ValueError(
+            f"the GPW indicators page has mostly null shares ({shares_ratio:.0%}; layout changed?)"
+        )
     lake.append_partition(root, "bronze", TABLE, day, df.sort("isin"))
     log.info("indicators %s: %d companies", day, df.height)
     return df.height

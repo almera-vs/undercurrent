@@ -6,7 +6,7 @@ with ev as (
     select
         r.report_id, r.signal_type, r.subtype, r.isin, r.market, r.ticker, r.issuer_name,
         r.title, r.published_at, r.known_at, r.insider_side, r.insider_role,
-        r.insider_value, r.source_url,
+        r.insider_value, r.insider_currency, r.source_url,
         (
             select min(s.trade_date) from {{ ref('sessions') }} s
             where timezone('Europe/Warsaw', r.known_at) < (s.trade_date + interval 17 hour + interval 5 minute)
@@ -26,5 +26,5 @@ select
         e.market
     ) as market,
     e.ticker, e.issuer_name, e.title, e.published_at, e.known_at,
-    e.insider_side, e.insider_role, e.insider_value, e.source_url, e.event_date
+    e.insider_side, e.insider_role, e.insider_value, e.insider_currency, e.source_url, e.event_date
 from ev e

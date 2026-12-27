@@ -14,7 +14,8 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import Sequence
+import time as time_mod
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -337,15 +338,17 @@ def _fact_line(r: dict[str, Any], lang: str = "en") -> str:
     vol = r.get("insider_volume")
     price = r.get("insider_avg_price")
     value = r.get("insider_value")
+    ccy = (r.get("insider_currency") or "PLN").upper()
     if lang == "pl":
+        unit = "zł" if ccy == "PLN" else ccy
         who = i18n.ROLE_LABELS["pl"].get(role, "insider")
         what = i18n.SIDE_LABELS["pl"].get(side)
         if what and vol:
             s = f"{what.capitalize()} ({who}): {num(vol, 'pl')} akcji"
             if price:
-                s += f" po {num(price, 'pl')} zł"
+                s += f" po {num(price, 'pl')} {unit}"
             if value:
-                s += f" ({short_pln(value, 'pl')} zł)"
+                s += f" ({short_pln(value, 'pl')} {unit})"
             return s + "."
         if what:
             return f"{what.capitalize()} akcji ({who}); wolumen i cena nie są podane."
@@ -356,9 +359,9 @@ def _fact_line(r: dict[str, Any], lang: str = "en") -> str:
     if verb and vol:
         s = f"{who} {verb} {num(vol)} shares"
         if price:
-            s += f" at {price:.2f} PLN"
+            s += f" at {price:.2f} {ccy}"
         if value:
-            s += f" ({short_pln(value)} PLN)"
+            s += f" ({short_pln(value)} {ccy})"
         return s + "."
     if verb:
         return f"{who} {verb} shares; volume and price are not stated."
@@ -372,10 +375,21 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
 
     con = duckdb.connect(str(duckdb_path(work)))
     try:
+        rep_cols = {
+            r[0]
+            for r in con.sql(
+                "select column_name from information_schema.columns where table_name = 'reports'"
+            ).fetchall()
+        }
+        ccy_expr = (
+            "insider_currency"
+            if "insider_currency" in rep_cols
+            else "cast(null as varchar) as insider_currency"
+        )
         reports = con.sql(
             "select report_id, site, system, kind, issuer_name, ticker, short_name, isin, title, "
             "subject, legal_basis, signal_type, subtype, insider_person, insider_role, "
-            "insider_side, insider_volume, insider_avg_price, insider_value, "
+            f"insider_side, insider_volume, insider_avg_price, insider_value, {ccy_expr}, "
             "insider_trade_date, insider_venue, insider_parse_notes, insider_source, "
             "insider_form_url, published_at_local, body_text, market, "
             "known_at, source_url, report_number from reports"
@@ -1679,15 +1693,62 @@ def digest_message(ctx: SiteContext, max_items: int = 5) -> tuple[str, dict[str,
     return "\n".join(lines), {"inline_keyboard": [buttons]}
 
 
+TELEGRAM_MAX_CHARS = 4096
+TELEGRAM_RETRY_PAUSES_S: tuple[float, ...] = (2.0, 5.0)
+DIGEST_CACHE_FILE = "digest_telegram.json"
+
+
+def has_telegram_env() -> bool:
+    """True when either Telegram credential variable is set in the environment."""
+    return bool(os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_CHAT_ID"))
+
+
+def _truncate_telegram_html(text: str, limit: int = TELEGRAM_MAX_CHARS) -> str:
+    """Fit ``text`` within Telegram's 4096-char limit without slicing HTML tags mid-line."""
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines()
+    note = "<i>… (truncated; full list on the site)</i>"
+    tail = lines[-2:] if len(lines) >= 3 else []
+    tail_str = "\n".join([note, *tail]) if tail else note
+    budget = limit - len(tail_str) - 1
+    if budget <= 0:
+        plain = html.unescape(text)
+        return html.escape(plain[: max(1, limit - 10)]) + "…"
+    kept: list[str] = []
+    used = 0
+    for ln in lines[: len(lines) - len(tail)]:
+        extra = len(ln) + (1 if kept else 0)
+        if used + extra > budget:
+            break
+        kept.append(ln)
+        used += extra
+    if not kept:
+        plain = html.unescape(text)
+        return html.escape(plain[: max(1, limit - 10)]) + "…"
+    return "\n".join([*kept, tail_str])
+
+
 def send_telegram(
-    text: str, markup: dict[str, Any] | None = None, transport: httpx.BaseTransport | None = None
+    text: str,
+    markup: dict[str, Any] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    *,
+    retry_pauses_s: tuple[float, ...] | None = None,
+    sleep: Callable[[float], None] = time_mod.sleep,
 ) -> bool:
     """POST a message to the configured chat. Returns False (and logs) if not configured."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat:
+    if not token and not chat:
         log.warning("Telegram not configured (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID); skipping")
         return False
+    if not token or not chat:
+        log.error(
+            "Telegram partially configured: both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID required"
+        )
+        return False
+    text = _truncate_telegram_html(text)
     payload: dict[str, Any] = {
         "chat_id": chat,
         "text": text,
@@ -1696,14 +1757,56 @@ def send_telegram(
     }
     if markup:
         payload["reply_markup"] = json.dumps(markup)
+    pauses = (
+        retry_pauses_s
+        if retry_pauses_s is not None
+        else (() if transport is not None else TELEGRAM_RETRY_PAUSES_S)
+    )
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     with httpx.Client(timeout=30, transport=transport) as c:
-        r = c.post(f"https://api.telegram.org/bot{token}/sendMessage", data=payload)
-    if r.status_code != 200:
-        # never echo the URL (it contains the token)
-        log.error("Telegram send failed: HTTP %s %s", r.status_code, r.text[:200])
-        return False
-    log.info("Telegram message sent (%d chars)", len(text))
-    return True
+        for attempt in range(len(pauses) + 1):
+            try:
+                r = c.post(url, data=payload)
+            except httpx.TransportError as exc:
+                log.warning(
+                    "Telegram transport error (attempt %d): %s", attempt + 1, type(exc).__name__
+                )
+                if attempt < len(pauses):
+                    sleep(pauses[attempt])
+                    continue
+                log.error("Telegram send failed after %d attempt(s)", attempt + 1)
+                return False
+            if r.status_code != 200:
+                # never echo the URL (it contains the token)
+                if attempt < len(pauses) and (r.status_code == 429 or r.status_code >= 500):
+                    wait = pauses[attempt]
+                    if r.status_code == 429:
+                        try:
+                            ra = float(r.json().get("parameters", {}).get("retry_after", wait))
+                            wait = min(max(ra, wait), 30.0)
+                        except (ValueError, AttributeError):
+                            pass
+                    log.warning(
+                        "Telegram HTTP %s (attempt %d); retrying in %.1fs",
+                        r.status_code,
+                        attempt + 1,
+                        wait,
+                    )
+                    sleep(wait)
+                    continue
+                log.error("Telegram send failed: HTTP %s %s", r.status_code, r.text[:200])
+                return False
+            try:
+                body = r.json()
+            except ValueError:
+                log.error("Telegram send failed: non-JSON HTTP 200 %s", r.text[:200])
+                return False
+            if not isinstance(body, dict) or body.get("ok") is not True:
+                log.error("Telegram API rejected message: %s", r.text[:200])
+                return False
+            log.info("Telegram message sent (%d chars)", len(text))
+            return True
+    return False
 
 
 def send_alert(message: str) -> bool:
@@ -1740,14 +1843,65 @@ def publish(
     ctx = gather(work, data_dir, day, site_url or os.environ.get("SITE_URL", DEFAULT_SITE_URL))
     files = render_site(ctx, out)
     log.info("site: %d pages in %s", len(files), out)
+    text, markup = digest_message(ctx)
+    if digest:
+        work.mkdir(parents=True, exist_ok=True)
+        (work / DIGEST_CACHE_FILE).write_text(
+            json.dumps(
+                {"day": day.isoformat(), "text": text, "markup": markup},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    if send:
+        ok = send_telegram(text, markup)
+        if not ok and has_telegram_env():
+            raise RuntimeError(f"Telegram digest delivery failed for {day}")
     if digest:
         arch = digest_dir / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}.md"
         arch.parent.mkdir(parents=True, exist_ok=True)
         arch.write_text(digest_markdown(ctx), encoding="utf-8")
-    if send:
-        text, markup = digest_message(ctx)
-        send_telegram(text, markup)
     return ctx
+
+
+def send_cached_digest(
+    work: Path,
+    data_dir: Path,
+    day: date,
+    *,
+    site_url: str | None = None,
+) -> bool:
+    """Send the digest cached by ``publish(..., send=False)`` (or gather if missing)."""
+    from undercurrent import gpw_calendar
+
+    if gpw_calendar.closed_reason(day):
+        log.info("%s: GPW closed; no digest to send", day)
+        return True
+    runs = lake.read_state(data_dir, "runs")
+    if runs is not None and runs.height:
+        mine = runs.filter(pl.col("run_date") == day).sort("started_at")
+        if mine.height and "no GPW session" in (mine.row(-1, named=True).get("notes") or ""):
+            log.info("%s: no GPW session data; skipping digest send", day)
+            return True
+    cache = work / DIGEST_CACHE_FILE
+    text: str
+    markup: dict[str, Any]
+    if cache.exists():
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        if cached.get("day") == day.isoformat():
+            text, markup = cached["text"], cached["markup"]
+        else:
+            ctx = gather(
+                work, data_dir, day, site_url or os.environ.get("SITE_URL", DEFAULT_SITE_URL)
+            )
+            text, markup = digest_message(ctx)
+    else:
+        ctx = gather(work, data_dir, day, site_url or os.environ.get("SITE_URL", DEFAULT_SITE_URL))
+        text, markup = digest_message(ctx)
+    ok = send_telegram(text, markup)
+    if not ok and has_telegram_env():
+        raise RuntimeError(f"Telegram digest delivery failed for {day}")
+    return ok
 
 
 def expected_run_date(now: datetime) -> date:
@@ -1765,13 +1919,17 @@ def expected_run_date(now: datetime) -> date:
 
 
 def is_stale(data_dir: Path, now: datetime | None = None) -> str | None:
-    """Reason string if the latest due weekday run hasn't succeeded, else None."""
+    """Reason string if the latest due weekday run hasn't cleanly succeeded, else None."""
     today = expected_run_date(now or datetime.now(UTC))
     runs = lake.read_state(data_dir, "runs")
     if runs is None or runs.height == 0:
         return "no runs recorded"
-    ok = runs.filter(pl.col("status").is_in(["ok", "degraded"]) & (pl.col("run_date") == today))
-    if ok.height == 0:
-        last = str(runs["run_date"].max())
-        return f"no successful run for {today} (last run date: {last})"
-    return None
+    today_runs = runs.filter(pl.col("run_date") == today).sort("started_at")
+    if today_runs.filter(pl.col("status") == "ok").height > 0:
+        return None
+    degraded = today_runs.filter(pl.col("status") == "degraded")
+    if degraded.height > 0:
+        notes = degraded.row(-1, named=True).get("notes") or "see run log"
+        return f"run for {today} was degraded ({notes})"
+    last = str(runs["run_date"].max())
+    return f"no successful run for {today} (last run date: {last})"

@@ -1384,12 +1384,22 @@ def record_forecasts(
     return df
 
 
-def run_pick(duckdb_file: Path, work: Path, data_dir: Path, day: date) -> Path:
+def run_pick(
+    duckdb_file: Path,
+    work: Path,
+    data_dir: Path,
+    day: date,
+    *,
+    require_state_for_live: bool = False,
+) -> Path:
     """Compute the pick, write ``gold/pick_*.parquet`` and append the live records.
 
     The basket's weekly record is the live record; the forecast ledger records every scored
     stock. The single pick's own record (``state/picks``) is no longer appended to: the
-    basket replaced it as the decision before its first live week.
+    basket replaced it as the decision before its first live week. When
+    ``require_state_for_live`` is true (or existing live ledger rows already used market-state
+    variants), a missing market state skips appending fallback flat-cost forecasts to the
+    immutable live ledgers.
     """
     from undercurrent.pick_features import load_inputs
 
@@ -1402,13 +1412,25 @@ def run_pick(duckdb_file: Path, work: Path, data_dir: Path, day: date) -> Path:
         basket_live = basket_live.filter(pl.col("week") <= day)
     out = compute(load_inputs(duckdb_file, as_of, data_dir), ledger, basket_live)
     gold = work / "gold"
+    prior_used_state = bool(
+        ledger is not None
+        and "variant" in ledger.columns
+        and ledger.filter(pl.col("variant") != "base").height > 0
+    )
+    uses_state = bool(out["summary"].get("uses_state"))
     if out["model"] is not None:
-        record_forecasts(data_dir, out["panel"], out["scores"], out["summary"], day)
-        recorded = record_basket(
-            data_dir, out["panel"], out["basket_now"], out["basket_cost"], day, as_of
-        )
-        if recorded is not None:
-            basket_live = recorded
+        if not uses_state and (require_state_for_live or prior_used_state):
+            log.warning(
+                "pick %s: market state missing; skipping live ledger append for fallback model",
+                day,
+            )
+        else:
+            record_forecasts(data_dir, out["panel"], out["scores"], out["summary"], day)
+            recorded = record_basket(
+                data_dir, out["panel"], out["basket_now"], out["basket_cost"], day, as_of
+            )
+            if recorded is not None:
+                basket_live = recorded
     out["summary"] |= headline_record(basket_live, out["summary"].get("headline_isin"))
     summary = pl.DataFrame([out["summary"]])
     lake.write_frame(summary, gold / "pick_summary.parquet")

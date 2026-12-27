@@ -134,8 +134,10 @@ def parse_listing(html: str) -> tuple[list[Report], datetime | None]:
     return out, oldest
 
 
-def reports_for(client: PoliteClient, symbol: str, since: date = SINCE) -> list[Report]:
-    """The company's possible annual report pages published since ``since``, newest first."""
+def _reports_for(
+    client: PoliteClient, symbol: str, since: date = SINCE
+) -> tuple[list[Report], bool]:
+    """Candidate annual report pages since ``since``, newest first, and whether all pages loaded."""
     out: list[Report] = []
     base = LISTING_URL.format(symbol=symbol)
     for page in range(1, MAX_PAGES + 1):
@@ -144,14 +146,19 @@ def reports_for(client: PoliteClient, symbol: str, since: date = SINCE) -> list[
             res = client.get(url, max_age_s=86400)
         except Exception as exc:
             log.info("bankier %s page %d: %s", symbol, page, exc)
-            break
+            return out, False
         if f"/akcje/{symbol}/".lower() not in res.url.lower() + "/":
             break  # redirected away: Bankier has no such symbol
         found, oldest = parse_listing(res.text())
         out += [r for r in found if r.published.date() >= since]
         if oldest is None or oldest.date() < since:
             break
-    return out
+    return out, True
+
+
+def reports_for(client: PoliteClient, symbol: str, since: date = SINCE) -> list[Report]:
+    """The company's possible annual report pages published since ``since``, newest first."""
+    return _reports_for(client, symbol, since)[0]
 
 
 def classify(report: Report, html: str) -> Report:
@@ -206,18 +213,34 @@ def report_files(html: str, url: str) -> list[str]:
 
 def _number(text: str, fmt: str) -> float | None:
     """An inline XBRL figure as written (``1 234,5``) with its transformation format."""
-    t = text.strip().replace(" ", " ")
-    if "zero" in fmt or t in {"-", "–", "—"}:
+    t = text.strip().replace("\xa0", " ").replace("\u202f", " ")
+    if "zero" in fmt or t in {"-", "–", "—", "−"}:
         return 0.0
+    neg = False
+    if t.startswith("(") and t.endswith(")"):
+        neg = True
+        t = t[1:-1].strip()
+    elif t.startswith(("-", "−", "–")):
+        neg = True
+        t = t[1:].strip()
+    if "unit" in fmt:  # num-unit-decimal: "12 zł 34 gr" → 12.34
+        groups = re.findall(r"\d(?:[\d ]*\d)?", t)
+        if not groups:
+            return None
+        whole = int(groups[0].replace(" ", ""))
+        frac_s = groups[1].replace(" ", "") if len(groups) > 1 else ""
+        val = whole + (int(frac_s) / (10 ** len(frac_s)) if frac_s else 0.0)
+        return -val if neg else float(val)
     if "comma" in fmt:  # num-comma-decimal: 1.234,5 / 1 234,5
         t = t.replace(" ", "").replace(".", "").replace(",", ".")
     else:  # num-dot-decimal: 1,234.5 / 1 234.5
         t = t.replace(" ", "").replace(",", "")
     t = re.sub(r"[^0-9.]", "", t)
     try:
-        return float(t)
+        v = float(t)
     except ValueError:
         return None
+    return -v if neg else v
 
 
 def _qname(name: str, nsmap: dict[str | None, str]) -> str:
@@ -300,9 +323,13 @@ def facts_from_ixbrl(
         value = _number("".join(el.itertext()), el.get("format", ""))
         if value is None or not math.isfinite(value):
             continue
-        value *= 10 ** int(el.get("scale", "0") or 0)
+        try:
+            scale = int((el.get("scale") or "0").strip())
+        except ValueError:
+            continue
+        value *= 10**scale
         if el.get("sign") == "-":
-            value = -value
+            value = -abs(value)
         start, end = period
         key = f"{filing_id}:{concept}:{start}:{end}:{unit}"
         dec = el.get("decimals", "").strip()
@@ -403,11 +430,13 @@ def _read_report(
     if not files:
         return {"status": "no_package"}
     fid = "bankier-" + re.sub(r"\D", "", r.url.rsplit("-", 1)[-1])
+    download_errors = 0
     for url in files[:3]:
         try:
             res = client.get(url, use_cache=False)
         except Exception as exc:
             log.info("bankier file %s: %s", url, exc)
+            download_errors += 1
             continue
         doc = report_from_package(res.content[:MAX_PACKAGE_BYTES])
         if not doc:
@@ -416,7 +445,13 @@ def _read_report(
         if lei is None or facts.height < 5:
             continue
         if lei not in lei_isins:
-            lei_isins[lei] = set(esef.isins_for(client, lei))
+            try:
+                fetched_isins = set(esef.isins_for(client, lei))
+            except Exception as exc:
+                log.info("bankier gleif %s: %s", lei, exc)
+                download_errors += 1
+                continue
+            lei_isins[lei] = fetched_isins
             new_leis += [{"lei": lei, "isin": i, "checked_at": r.published} for i in lei_isins[lei]]
         isins = lei_isins[lei]
         if c.isin not in isins:
@@ -426,7 +461,8 @@ def _read_report(
             new_leis.append({"lei": lei, "isin": c.isin, "checked_at": r.published})
         lake.append_partition(root, "bronze", esef.TABLE, r.published.date(), facts, key="fact_key")
         return {"package": url, "lei": lei, "facts": facts.height, "status": "ok"}
-    return {"package": files[0], "status": "not_ixbrl"}
+    status = "download_error" if download_errors else "not_ixbrl"
+    return {"package": files[0], "status": status}
 
 
 def _read_state(root: Path, name: str) -> pl.DataFrame | None:
@@ -444,7 +480,11 @@ def ingest(
     """Look up the companies due, read their new annual reports, write facts and state."""
     now = now or datetime.now(UTC)
     pages = _read_state(root, STATE)
-    seen = set(pages["url"].to_list()) if pages is not None else set()
+    seen = (
+        set(pages.filter(pl.col("status") != "download_error")["url"].to_list())
+        if pages is not None
+        else set()
+    )
     checked = _read_state(root, COMPANY_STATE)
     last = (
         {r["isin"]: r["checked_at"] for r in checked.iter_rows(named=True)}
@@ -465,23 +505,35 @@ def ingest(
     looked: list[dict[str, Any]] = []
     known = {c.isin for c in companies}
     for c in due[:max_companies]:
+        listing_ok = True
         try:
-            found = [r for r in reports_for(client, c.symbol) if r.url not in seen]
+            all_found, listing_ok = _reports_for(client, c.symbol)
+            found = [r for r in all_found if r.url not in seen]
         except Exception as exc:  # one company's failure does not stop the run
             log.warning("bankier %s: %s", c.symbol, exc)
             found = []
+            listing_ok = False
         pages_html: dict[str, tuple[str, str]] = {}
         typed: list[Report] = []
+        pages_ok = True
         for r in found:
             try:
                 page = client.get(r.url, max_age_s=30 * 86400)
             except Exception as exc:
                 log.warning("bankier page %s: %s", r.url, exc)
+                pages_ok = False
                 continue
             pages_html[r.url] = (page.text(), page.url)
             typed.append(classify(r, page.text()))
-        chosen = {r.url for r in pick(typed)}
+        complete = listing_ok and pages_ok
+        # When some candidate pages failed to load, never commit to a standalone RR (the failed
+        # sibling page may be the consolidated SRR) and do not mark siblings "not_chosen" yet.
+        picked = [r for r in pick(typed) if complete or r.kind == "SRR"]
+        chosen = {r.url for r in picked}
+        had_download_error = False
         for r in typed:
+            if not complete and r.url not in chosen and r.kind is not None:
+                continue
             row: dict[str, Any] = {
                 "url": r.url,
                 "isin": c.isin,
@@ -499,14 +551,19 @@ def ingest(
                 html, base = pages_html[r.url]
                 row |= _read_report(client, r, c, html, base, known, lei_isins, new_leis, root)
                 n_facts += row["facts"]
+                if row["status"] == "download_error":
+                    had_download_error = True
             new_pages.append(row)
-            seen.add(r.url)
-        looked.append({"isin": c.isin, "symbol": c.symbol, "checked_at": now})
+            if row["status"] != "download_error":
+                seen.add(r.url)
+        if complete and not had_download_error:
+            looked.append({"isin": c.isin, "symbol": c.symbol, "checked_at": now})
     if new_pages:
         df = pl.DataFrame(new_pages, schema=STATE_SCHEMA)
-        lake.write_state(
-            root, STATE, df if pages is None else pl.concat([pages, df], how="diagonal_relaxed")
-        )
+        merged_pages = (
+            df if pages is None else pl.concat([pages, df], how="diagonal_relaxed")
+        ).unique(["url"], keep="last")
+        lake.write_state(root, STATE, merged_pages)
     if looked:
         df = pl.DataFrame(looked)
         if checked is not None:
@@ -521,6 +578,7 @@ def ingest(
             merged_leis.unique(["lei", "isin"], keep="last"),
         )
     ok = sum(1 for p in new_pages if p["status"] == "ok")
+    dl_err = sum(1 for p in new_pages if p["status"] == "download_error")
     log.info(
         "esef via bankier: %d companies, %d reports read (%d ok), %d facts",
         len(looked),
@@ -528,4 +586,11 @@ def ingest(
         ok,
         n_facts,
     )
-    return {"companies": len(looked), "reports": len(new_pages), "ok": ok, "facts": n_facts}
+    return {
+        "due": len(due[:max_companies]),
+        "companies": len(looked),
+        "reports": len(new_pages),
+        "ok": ok,
+        "download_errors": dl_err,
+        "facts": n_facts,
+    }

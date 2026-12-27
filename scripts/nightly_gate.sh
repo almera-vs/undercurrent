@@ -38,8 +38,19 @@ digest_exists() {
   if [ -n "${DIGEST_EXISTS:-}" ]; then
     $DIGEST_EXISTS "$1"
   else
-    gh api "repos/${GITHUB_REPOSITORY}/contents/digests/${1:0:4}/${1:5:2}/${1:8:2}.md" \
-      --silent >/dev/null 2>&1
+    local path="repos/${GITHUB_REPOSITORY}/contents/digests/${1:0:4}/${1:5:2}/${1:8:2}.md"
+    local out rc=0 status
+    out=$(gh api -i "$path" 2>&1) || rc=$?
+    status=$(printf '%s\n' "$out" | awk 'toupper($1) ~ /^HTTP\// { code=$2 } END { print code }')
+    if [ "$rc" -eq 0 ] || [ "$status" = "200" ]; then
+      return 0
+    fi
+    if [ "$status" = "404" ]; then
+      return 1
+    fi
+    echo "nightly_gate: GitHub API check for $path failed (rc=$rc, status=${status:-none})" >&2
+    printf '%s\n' "$out" | head -n 5 >&2
+    exit 1
   fi
 }
 

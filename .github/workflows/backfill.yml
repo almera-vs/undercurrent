@@ -101,7 +101,9 @@ jobs:
       - name: backfill
         run: uv run undercurrent --data-dir data backfill --start "${{ matrix.month.start }}" --end "${{ matrix.month.end }}"
       - name: lake size check
+        id: lake
+        if: ${{ !cancelled() }}
         run: uv run undercurrent --data-dir data check-lake --max-mb 900
       - name: commit data
-        if: always()
+        if: ${{ !cancelled() && steps.lake.outcome != 'failure' }}
         run: scripts/commit_data.sh "backfill ${{ matrix.month.start }}..${{ matrix.month.end }}"

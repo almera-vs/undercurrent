@@ -49,9 +49,13 @@ def _build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="run the nightly pipeline for one trading day")
     run.add_argument("--date", type=_parse_date, default=_parse_date("today"))
     run.add_argument("--no-publish", action="store_true", help="skip site + Telegram")
+    run.add_argument("--no-send", action="store_true", help="render site + archive, defer Telegram")
     run.add_argument(
         "--no-wait-nc", action="store_true", help="don't poll for the NewConnect price file"
     )
+
+    sd = sub.add_parser("send-digest", help="send the cached Telegram digest for one trading day")
+    sd.add_argument("--date", type=_parse_date, default=_parse_date("today"))
 
     bf = sub.add_parser("backfill", help="ingest + parse a historical date range")
     bf.add_argument("--start", type=_parse_date, required=True)
@@ -212,9 +216,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--companies", type=int, default=40, help="at most this many company cards paged per run"
     )
 
-    sub.add_parser(
+    grc = sub.add_parser(
         "gpw-reconcile",
         help="compare the exchange's figures with ESEF filings of the same year and scope",
+    )
+    grc.add_argument(
+        "--min-within-5pct",
+        type=float,
+        default=0.0,
+        help="fail if any concept with >= 5 pairs agrees within 5%% less often than this",
     )
 
     eb = sub.add_parser(
@@ -246,8 +256,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         data_dir=args.data_dir,
         work_dir=args.work_dir,
         publish=not args.no_publish,
+        send_digest=not args.no_send,
         wait_for_nc=not args.no_wait_nc,
     )
+
+
+def cmd_send_digest(args: argparse.Namespace) -> int:
+    """Send the cached Telegram digest after data commits succeed."""
+    from undercurrent import publish
+
+    publish.send_cached_digest(args.work_dir, args.data_dir, args.date)
+    return 0
 
 
 def cmd_nightly_date(args: argparse.Namespace) -> int:
@@ -325,8 +344,8 @@ def cmd_alert(args: argparse.Namespace) -> int:
     msg = msg or "The nightly job failed. See the Actions log."
     if args.run_date is not None:
         msg = f"{msg}\n{failure_details(args.data_dir, args.run_date, args.failed_step)}"
-    publish.send_alert(msg)
-    return 0
+    ok = publish.send_alert(msg)
+    return 0 if ok else 1
 
 
 def failure_details(data_dir: Path, day: date, failed_step: str | None) -> str:
@@ -686,6 +705,17 @@ def cmd_gpw_reconcile(args: argparse.Namespace) -> int:
         print(summary)
         print("largest differences:")
         print(worst)
+    if args.min_within_5pct > 0:
+        bad = summary.filter(
+            (pl.col("pairs") >= 5) & (pl.col("within_5pct") < args.min_within_5pct)
+        )
+        if bad.height:
+            for r in bad.iter_rows(named=True):
+                print(
+                    f"ALARM: {r['concept']} within_5pct={r['within_5pct']:.1%} "
+                    f"(< {args.min_within_5pct:.0%}, pairs={r['pairs']})"
+                )
+            return 1
     return 0
 
 
@@ -698,6 +728,14 @@ def cmd_esef_bankier(args: argparse.Namespace) -> int:
     with PoliteClient() as client:
         out = esef_bankier.ingest(client, args.data_dir, companies, max_companies=args.max)
     print(f"esef via bankier: {len(companies)} listed, {out}")
+    if out.get("due", 0) > 0 and out["companies"] == 0:
+        log.error("Bankier failed on every due company (%d due, 0 checked)", out["due"])
+        return 1
+    if out.get("download_errors", 0) > 0 and out["ok"] == 0:
+        log.error(
+            "every chosen Bankier package failed to download (%d errors)", out["download_errors"]
+        )
+        return 1
     return 0
 
 
@@ -717,7 +755,7 @@ def cmd_logos(args: argparse.Namespace) -> int:
 
 def cmd_probe(args: argparse.Namespace) -> int:
     """Probe sources and print a Markdown table (and to the Actions step summary)."""
-    from undercurrent.probe import run_probe, to_json, to_markdown
+    from undercurrent.probe import failed_required, run_probe, to_json, to_markdown
 
     results = run_probe(args.date, args.geru_id, args.attachment)
     md = to_markdown(results)
@@ -728,6 +766,10 @@ def cmd_probe(args: argparse.Namespace) -> int:
             fh.write("## Source probe\n\n" + md + "\n")
     if args.json:
         args.json.write_text(to_json(results), encoding="utf-8")
+    broken = failed_required(results)
+    if broken:
+        log.error("required probe sources failed or blocked: %s", ", ".join(broken))
+        return 1
     return 0
 
 
@@ -740,6 +782,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     handlers = {
         "run": cmd_run,
+        "send-digest": cmd_send_digest,
         "nightly-date": cmd_nightly_date,
         "backfill": cmd_backfill,
         "probe": cmd_probe,

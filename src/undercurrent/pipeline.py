@@ -35,6 +35,7 @@ NC_WAIT_UNTIL_LOCAL = time(20, 5)
 # Run note on an exchange holiday, followed by its name (gpw_calendar). Not a problem.
 CLOSED_NOTE = "GPW closed: "
 INDICATORS_NOTE = "GPW indicators not landed"
+CONVENIENCE_NOTES = ("xtb links not refreshed", "insider forms catch-up failed")
 NC_POLL_EVERY_S = 300
 # Never wait longer than this for the NewConnect file, whatever the clock says: a run started
 # hours early or late must not sit until the job times out.
@@ -92,7 +93,11 @@ class RunResult:
         An exchange holiday is not one, nor a missed GPW indicators table: the valuation then
         reads the previous session's, and the digest does not depend on it.
         """
-        return [n for n in self.notes if not n.startswith((CLOSED_NOTE, INDICATORS_NOTE))]
+        return [
+            n
+            for n in self.notes
+            if not n.startswith((CLOSED_NOTE, INDICATORS_NOTE, *CONVENIENCE_NOTES))
+        ]
 
     def row(self) -> dict[str, Any]:
         """Row for the runs table."""
@@ -124,34 +129,56 @@ def _record_run(root: Path, result: RunResult) -> None:
     lake.write_state(root, "runs", df.sort("started_at"))
 
 
-def _ingest_report_days(client: PoliteClient, root: Path, days: list[date], res: RunResult) -> None:
+def _ingest_report_days(
+    client: PoliteClient,
+    root: Path,
+    days: list[date],
+    res: RunResult,
+    *,
+    target_day: date | None = None,
+) -> None:
+    day_listed: int | None = None
     for d in days:
         st = ingest.ingest_reports(client, root, d)
         res.reports_listed += st.listed
         res.reports_new += st.written
         res.reports_failed += st.failed + st.blocked
+        if target_day is not None and d == target_day:
+            day_listed = st.listed
         log.info("reports %s: %s", d, json.dumps(st.as_dict(), ensure_ascii=False))
+    if res.reports_failed > 0:
+        res.notes.append(f"{res.reports_failed} report page(s) failed")
+    if target_day is not None and day_listed == 0 and gpw_calendar.is_session(target_day):
+        res.notes.append(f"no reports listed for {target_day}")
 
 
-def _collect_forms(client: PoliteClient, root: Path, days: list[date]) -> None:
+def _collect_forms(
+    client: PoliteClient, root: Path, days: list[date], res: RunResult | None = None
+) -> None:
     """Notification forms for recent insider reports. Never fails the run."""
     from undercurrent import forms
 
     try:
         st = forms.collect_forms(client, root, days)
         log.info("insider forms: %s", json.dumps(st.as_dict(), ensure_ascii=False))
-    except Exception:
+    except Exception as exc:
         log.exception("insider forms collection failed; continuing without")
+        if res is not None:
+            res.notes.append(f"insider forms not collected ({type(exc).__name__})")
 
 
-def _catch_up_forms(client: PoliteClient, root: Path, budget_s: float) -> None:
+def _catch_up_forms(
+    client: PoliteClient, root: Path, budget_s: float, res: RunResult | None = None
+) -> None:
     from undercurrent import forms
 
     try:
         done = forms.catch_up(client, root, budget_s=budget_s, skip_recent_days=FORMS_WINDOW_DAYS)
         log.info("insider forms catch-up: %d months", len(done))
-    except Exception:
+    except Exception as exc:
         log.exception("insider forms catch-up failed; continuing without")
+        if res is not None:
+            res.notes.append(f"insider forms catch-up failed ({type(exc).__name__})")
 
 
 def _recent_sessions(day: date, n: int) -> list[date]:
@@ -211,6 +238,7 @@ def run_day(
     data_dir: Path,
     work_dir: Path = Path(".work"),
     publish: bool = True,
+    send_digest: bool = True,
     wait_for_nc: bool = True,
     run_transform: bool = True,
     site_dir: Path = Path("_site"),
@@ -238,10 +266,14 @@ def run_day(
         this_month = day.replace(day=1)
         prev_month = (this_month - timedelta(days=1)).replace(day=1)
         retry = [d for d in ingest.failed_days(data_dir, [prev_month, this_month]) if d not in days]
-        _ingest_report_days(client, data_dir, retry + days, res)
+        _ingest_report_days(client, data_dir, retry + days, res, target_day=None if closed else day)
         forms_days = [day - timedelta(days=i) for i in range(FORMS_WINDOW_DAYS - 1, -1, -1)]
-        _collect_forms(client, data_dir, sorted(set(retry + forms_days)))
+        _collect_forms(client, data_dir, sorted(set(retry + forms_days)), res)
         _fill_price_gaps(client, data_dir, day, res)
+        # If GPW had no session archive after all (unlisted holiday or delayed archive), retract
+        # the "no reports listed" note so it matches the no-session alert path.
+        if any(n.startswith("no GPW session") for n in res.notes):
+            res.notes = [n for n in res.notes if n != f"no reports listed for {day}"]
         wait_until = None
         if wait_for_nc:
             wait_until = datetime.combine(day, NC_WAIT_UNTIL_LOCAL, tzinfo=WARSAW).astimezone(UTC)
@@ -256,16 +288,17 @@ def run_day(
             from undercurrent import study, transform
 
             transform.build(data_dir, work_dir, as_of=study.as_of_for(day).isoformat())
+            _check_quarantined_day(transform.duckdb_path(work_dir), day, res)
             stats_path = study.run_study(transform.duckdb_path(work_dir), work_dir, day)
             snapshot_gold(data_dir, stats_path, day)
-            _run_setups(work_dir, transform.duckdb_path(work_dir), day, data_dir)
-            _run_market_state(work_dir, transform.duckdb_path(work_dir), day)
+            _run_setups(work_dir, transform.duckdb_path(work_dir), day, data_dir, res)
+            _run_market_state(work_dir, transform.duckdb_path(work_dir), day, res)
             if not closed:
                 _run_news(work_dir, data_dir, day, res)
-            _run_reactions(work_dir, transform.duckdb_path(work_dir), day)
-            _run_calendar_and_owners(work_dir, transform.duckdb_path(work_dir), day)
+            _run_reactions(work_dir, transform.duckdb_path(work_dir), day, res)
+            _run_calendar_and_owners(work_dir, transform.duckdb_path(work_dir), day, res)
             _run_pick(work_dir, data_dir, transform.duckdb_path(work_dir), day, res)
-            _refresh_xtb_links(client, data_dir, transform.duckdb_path(work_dir), clock())
+            _refresh_xtb_links(client, data_dir, transform.duckdb_path(work_dir), clock(), res)
         res.status = "ok" if not res.problems else "degraded"
         if publish and run_transform:
             from undercurrent import publish as pub
@@ -280,18 +313,20 @@ def run_day(
                 day,
                 out=site_dir,
                 digest_dir=digest_dir,
-                send=not no_session and not closed,
+                send=send_digest and not no_session and not closed,
                 digest=not closed,
             )
             if no_session:
-                pub.send_alert(
+                alert_ok = pub.send_alert(
                     f"No GPW session data for {day} (holiday, or the archive is late). "
                     "No digest tonight."
                 )
+                if not alert_ok and pub.has_telegram_env():
+                    raise RuntimeError(f"Telegram no-session alert delivery failed for {day}")
         elif not publish:
             log.info("publish disabled")
         if forms_catch_up_s > 0:
-            _catch_up_forms(client, data_dir, forms_catch_up_s)
+            _catch_up_forms(client, data_dir, forms_catch_up_s, res)
         return 0
     except Exception as exc:
         res.status = "failed"
@@ -354,10 +389,18 @@ def _ingest_indicators(client: PoliteClient, data_dir: Path, day: date, res: Run
     except Exception as exc:  # the digest must not wait on it
         log.warning("GPW indicators not landed: %s: %s", type(exc).__name__, exc)
         res.notes.append(f"{INDICATORS_NOTE} ({type(exc).__name__})")
+        latest_df = indicators.latest(data_dir, day)
+        last_ind = (
+            latest_df["trade_date"].max() if latest_df is not None and latest_df.height else None
+        )
+        if isinstance(last_ind, date) and gpw_calendar.sessions_between(last_ind, day) >= 2:
+            res.notes.append(f"GPW indicators stale since {last_ind}")
 
 
-def _run_setups(work_dir: Path, duckdb_file: Path, day: date, data_dir: Path) -> None:
-    """Chart setups through the event study (``setups.py``). A failure is logged, not fatal.
+def _run_setups(
+    work_dir: Path, duckdb_file: Path, day: date, data_dir: Path, res: RunResult | None = None
+) -> None:
+    """Chart setups through the event study (``setups.py``). A failure is logged and noted.
 
     A table from an earlier run is removed first, so the site never shows yesterday's.
     """
@@ -369,14 +412,39 @@ def _run_setups(work_dir: Path, duckdb_file: Path, day: date, data_dir: Path) ->
         setups.run_setups(duckdb_file, work_dir, day, data_dir)
     except Exception as exc:  # the digest must not wait on it
         log.warning("chart setups not computed: %s: %s", type(exc).__name__, exc)
+        if res is not None:
+            res.notes.append(f"chart setups not computed ({type(exc).__name__})")
 
 
-def _run_market_state(work_dir: Path, duckdb_file: Path, day: date) -> None:
-    """Market state (``market_state.py``), read by the pick. A failure is logged, not fatal.
+def _check_quarantined_day(duckdb_file: Path, day: date, res: RunResult) -> None:
+    """Flag unsettled quarantined corporate-action moves on ``day`` so they are reviewed."""
+    import duckdb
+
+    con = duckdb.connect(str(duckdb_file))
+    try:
+        rows = con.execute(
+            "select ticker, isin from adjusted_prices "
+            "where trade_date = ? and coalesce(quarantined, false) and override_action is null "
+            "order by isin",
+            [day],
+        ).fetchall()
+    finally:
+        con.close()
+    if rows:
+        names = ", ".join(f"{t or i} ({i})" for t, i in rows[:5])
+        more = f" +{len(rows) - 5} more" if len(rows) > 5 else ""
+        log.warning("quarantined ex-date move(s) on %s: %s%s", day, names, more)
+        res.notes.append(f"quarantined ex-date move(s) on {day}: {names}{more}")
+
+
+def _run_market_state(
+    work_dir: Path, duckdb_file: Path, day: date, res: RunResult | None = None
+) -> None:
+    """Market state (``market_state.py``), read by the pick. A failure is logged and noted.
 
     A table left over from an earlier run is removed first, so a failure can never feed the
-    pick yesterday's state: the pick then falls back to its base model at flat costs and
-    records that it did (``uses_state`` in its summary).
+    pick yesterday's state: the pick then falls back to its base model at flat costs without
+    appending to the live ledgers, and records that it did (``uses_state`` in its summary).
     """
     from undercurrent import market_state
     from undercurrent.pick_features import STATE_FILE
@@ -386,6 +454,8 @@ def _run_market_state(work_dir: Path, duckdb_file: Path, day: date) -> None:
         market_state.run_market_state(duckdb_file, work_dir, day)
     except Exception as exc:  # the digest must not wait on it
         log.warning("market state not computed: %s: %s", type(exc).__name__, exc)
+        if res is not None:
+            res.notes.append(f"market state not computed ({type(exc).__name__})")
 
 
 def _run_news(work_dir: Path, data_dir: Path, day: date, res: RunResult) -> None:
@@ -403,7 +473,9 @@ def _run_news(work_dir: Path, data_dir: Path, day: date, res: RunResult) -> None
         res.notes.append(f"news timeline not collected ({type(exc).__name__})")
 
 
-def _run_reactions(work_dir: Path, duckdb_file: Path, day: date) -> None:
+def _run_reactions(
+    work_dir: Path, duckdb_file: Path, day: date, res: RunResult | None = None
+) -> None:
     """How much each kind of report moves the price (``reactions.py``). Optional.
 
     It reads the market state, so it runs after it; tables from an earlier run are removed
@@ -420,10 +492,14 @@ def _run_reactions(work_dir: Path, duckdb_file: Path, day: date) -> None:
         reactions.run_reactions(duckdb_file, work_dir, day)
     except Exception as exc:  # the digest must not wait on it
         log.warning("reactions not computed: %s: %s", type(exc).__name__, exc)
+        if res is not None:
+            res.notes.append(f"reactions not computed ({type(exc).__name__})")
 
 
-def _run_calendar_and_owners(work_dir: Path, duckdb_file: Path, day: date) -> None:
-    """Corporate calendar and holder register. Optional: a failure is only logged.
+def _run_calendar_and_owners(
+    work_dir: Path, duckdb_file: Path, day: date, res: RunResult | None = None
+) -> None:
+    """Corporate calendar and holder register. Optional: a failure is logged and noted.
 
     Tables from an earlier run are removed first, so the site never shows yesterday's.
     """
@@ -440,6 +516,8 @@ def _run_calendar_and_owners(work_dir: Path, duckdb_file: Path, day: date) -> No
             step(duckdb_file, work_dir, day)
         except Exception as exc:  # the digest must not wait on it
             log.warning("%s not computed: %s: %s", label, type(exc).__name__, exc)
+            if res is not None:
+                res.notes.append(f"{label} not computed ({type(exc).__name__})")
 
 
 def _run_pick(
@@ -459,7 +537,7 @@ def _run_pick(
     for old in (work_dir / "gold").glob("pick_*.parquet"):
         old.unlink(missing_ok=True)
     try:
-        pick.run_pick(duckdb_file, work_dir, data_dir, day)
+        pick.run_pick(duckdb_file, work_dir, data_dir, day, require_state_for_live=True)
     except Exception as exc:  # the digest must not wait on the pick
         log.warning("stock of the week not computed: %s: %s", type(exc).__name__, exc)
         if res is not None:
@@ -467,9 +545,13 @@ def _run_pick(
 
 
 def _refresh_xtb_links(
-    client: PoliteClient, data_dir: Path, duckdb_file: Path, now: datetime
+    client: PoliteClient,
+    data_dir: Path,
+    duckdb_file: Path,
+    now: datetime,
+    res: RunResult | None = None,
 ) -> None:
-    """Verify XTB links for recent events' stocks. Optional: a failure is only logged."""
+    """Verify XTB links for recent events' stocks. Optional: a failure is logged and noted."""
     from undercurrent import xtb
 
     try:
@@ -480,6 +562,8 @@ def _refresh_xtb_links(
         xtb.refresh(client, data_dir, xtb.recent_companies(duckdb_file, since, also), now=now)
     except Exception as exc:  # the links are a convenience; the digest must not wait on them
         log.warning("xtb links not refreshed: %s: %s", type(exc).__name__, exc)
+        if res is not None:
+            res.notes.append(f"xtb links not refreshed ({type(exc).__name__})")
 
 
 def nightly_date(now: datetime) -> date:
@@ -600,8 +684,10 @@ def _network_error(exc: BaseException) -> bool:
 
 
 def price_gaps(data_dir: Path, start: date, end: date) -> list[date]:
-    """GPW sessions in ``[start, end]`` the price lake has no main-market file for."""
+    """GPW sessions in ``[start, end]`` missing main-market share or index archives."""
     have = lake.partition_dates(data_dir, "bronze", "prices_gpw", "trade_date")
+    if (data_dir / "bronze" / "indices_gpw").exists():
+        have &= lake.partition_dates(data_dir, "bronze", "indices_gpw", "trade_date")
     days = (start + timedelta(days=i) for i in range((end - start).days + 1))
     return [d for d in days if gpw_calendar.is_session(d) and d not in have]
 

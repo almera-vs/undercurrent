@@ -92,11 +92,13 @@ def _clean(text: str | None) -> str | None:
 def parse_listing(html: str, site: str) -> list[ListingRow]:
     """Parse the listing fragment returned by ``ajaxindex.php``."""
     tree = LexborHTMLParser(f"<ul>{html}</ul>")
+    li_nodes = [li for li in tree.css("li") if (li.text() or "").strip()]
     rows: list[ListingRow] = []
-    for li in tree.css("li"):
+    for li in li_nodes:
         date_node = li.css_first("span.date")
         link = li.css_first("strong.name a")
         if date_node is None or link is None:
+            log.warning("malformed listing <li> on %s: %r", site, (li.text() or "").strip()[:120])
             continue
         m = _DATE_LINE.search(date_node.text())
         gm = re.search(r"geru_id=(\d+)", link.attributes.get("href") or "")
@@ -120,6 +122,12 @@ def parse_listing(html: str, site: str) -> list[ListingRow]:
                 title=_clean(p.text()) if p is not None else None,
             )
         )
+    if li_nodes and not rows:
+        raise ValueError(
+            f"listing markup changed on {site}: {len(li_nodes)} <li> items yielded 0 reports"
+        )
+    if not li_nodes and len(html.strip()) >= 500:
+        raise ValueError(f"listing response on {site} ({len(html)} chars) contained no <li> items")
     return rows
 
 
@@ -130,10 +138,18 @@ def fetch_listing(client: PoliteClient, site: str, day: date) -> list[ListingRow
     while True:
         form = espi_list_form(day, offset=offset, limit=LIST_PAGE_SIZE, site=site)
         res = client.post(espi_list_url(site), data=form, use_cache=False)
-        page = parse_listing(res.text(), site)
-        page = [r for r in page if r.published_at_local.date() == day]
+        raw_html = res.text()
+        raw_li_count = sum(
+            1
+            for li in LexborHTMLParser(f"<ul>{raw_html}</ul>").css("li")
+            if (li.text() or "").strip()
+        )
+        raw_page = parse_listing(raw_html, site)
+        page = [r for r in raw_page if r.published_at_local.date() == day]
         out.extend(page)
-        if len(page) < LIST_PAGE_SIZE:
+        if raw_li_count < LIST_PAGE_SIZE or (
+            raw_page and all(r.published_at_local.date() < day for r in raw_page)
+        ):
             break
         offset += LIST_PAGE_SIZE
     seen: set[int] = set()
@@ -414,6 +430,11 @@ def ingest_reports(
                 _record_failure(failures, r, f"{type(exc).__name__}: {exc}", now)
                 log.warning("report %s failed: %s", r.report_id, exc)
                 continue
+            if page.template == "unknown":
+                stats.failed += 1
+                _record_failure(failures, r, "unrecognised report page template", now)
+                log.warning("report %s has unrecognised template; queued for retry", r.report_id)
+                continue
             stats.details[page.template] = stats.details.get(page.template, 0) + 1
             rows.append(_report_row(r, page, res, now))
             failures.pop(r.report_id, None)
@@ -543,10 +564,27 @@ _NC_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("low", ("low", "min.")),
     ("high", ("high", "maks.")),
     ("last", ("last", "ostatni")),
-    ("vwap", ("aggregated", "zagregowany")),
-    ("trades", ("number", "liczba")),
+    ("vwap", ("aggregated", "zagregowany", "kurs średni", "average price")),
+    ("trades", ("liczba transakcji", "number of trades", "number of trans")),
     ("volume", ("volume", "wolumen")),
-    ("value_pln", ("value", "wartość")),
+    ("value_pln", ("wartość obrotu", "trading value", "turnover")),
+)
+_NC_REQUIRED = frozenset(
+    {
+        "isin",
+        "ticker",
+        "name",
+        "currency",
+        "close",
+        "reference",
+        "change_pct",
+        "open",
+        "low",
+        "high",
+        "trades",
+        "volume",
+        "value_pln",
+    }
 )
 _NC_NUMERIC = (
     "close",
@@ -587,7 +625,7 @@ def parse_nc_daily(content: bytes, day: date, *, xlsx: bool) -> pl.DataFrame:
     )
     if first_data is None:
         raise NoSessionError(f"no share rows in NewConnect file for {day}")
-    heads = _nc_header(rows, n_cols, max(0, first_data - 6), first_data)
+    heads = _nc_header(rows, n_cols, max(1, first_data - 10), first_data)
     isin_col = next(
         c
         for c in range(n_cols)
@@ -603,6 +641,11 @@ def parse_nc_daily(content: bytes, day: date, *, xlsx: bool) -> pl.DataFrame:
             if any(k in h.lower() for k in keys):
                 mapping[target] = c
                 break
+    missing_nc = _NC_REQUIRED - set(mapping)
+    if missing_nc:
+        raise ValueError(
+            f"NewConnect daily columns changed for {day}; missing {sorted(missing_nc)}"
+        )
     ca_cols = [c for c in range(min(isin_col, 5)) if c not in mapping.values()]
     records = []
     for r in rows[first_data:]:
@@ -635,6 +678,8 @@ def parse_nc_daily(content: bytes, day: date, *, xlsx: bool) -> pl.DataFrame:
         ),
         pl.lit(day).alias("trade_date"),
     )
+    if not df["close"].is_not_null().any() or not df["reference"].is_not_null().any():
+        raise ValueError(f"NewConnect daily file for {day} has no numeric close/reference prices")
     return df.sort("isin")
 
 

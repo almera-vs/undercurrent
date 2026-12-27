@@ -140,15 +140,23 @@ class Parkiet:
         months = sorted({d.replace(day=1) for d in days})
         out: list[Candidate] = []
         today = datetime.now(WARSAW).date()
+        last_exc: Exception | None = None
+        failed = 0
         for m in months:
             url = f"{self.base}/sitemaps/sitemap.{m:%Y%m}.xml"
             current = (m.year, m.month) == (today.year, today.month)
             try:
                 xml = client.get(url, max_age_s=3600 if current else 30 * 86400).text()
-            except Exception as exc:  # a missing month is not fatal
+            except (
+                Exception
+            ) as exc:  # one missing month is not fatal unless every requested month fails
                 log.info("parkiet sitemap %s unavailable: %s", url, exc)
+                last_exc = exc
+                failed += 1
                 continue
             out += self.parse_sitemap(xml)
+        if months and failed == len(months) and last_exc is not None:
+            raise last_exc
         wanted = set(days)
         return [c for c in out if c.published_local.date() in wanted]
 

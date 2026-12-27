@@ -128,8 +128,21 @@ def load_inputs(duckdb_file: Path, as_of: datetime) -> StudyInputs:
             "select report_id, signal_type, subtype, insider_side, isin, known_at, event_date, "
             "market from events where isin is not null and event_date is not null"
         ).pl()
+        ap_cols = {
+            r[0]
+            for r in con.sql(
+                "select column_name from information_schema.columns "
+                "where table_name = 'adjusted_prices'"
+            ).fetchall()
+        }
+        extra = []
+        if "adj_close" in ap_cols:
+            extra.append("adj_close")
+        if "quarantined" in ap_cols:
+            extra.append("coalesce(quarantined, false) as quarantined")
+        extra_sql = (", " + ", ".join(extra)) if extra else ""
         rets = con.sql(
-            "select isin, trade_date, adj_ret, volume, close, value_pln, known_at "
+            f"select isin, trade_date, adj_ret, volume, close, value_pln{extra_sql}, known_at "
             "from adjusted_prices"
         ).pl()
         bench = con.sql(
@@ -207,6 +220,8 @@ class EventAR:
     ret: FloatArray | None = None  # the stock's daily returns
     mkt: FloatArray | None = None  # WIG's daily returns
     tradable: bool = True  # the stock traded on the entry session
+    adj_close: FloatArray | None = None  # back-adjusted close, for bridging single-stock halts
+    quarantined: npt.NDArray[np.bool_] | None = None  # unverified ex-date jump flags
 
     @property
     def month(self) -> str:
@@ -298,24 +313,34 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
     n_cal = len(cal)
     has_volume = "volume" in inputs.returns.columns
     has_liquidity = {"close", "value_pln"} <= set(inputs.returns.columns)
+    has_adj_close = "adj_close" in inputs.returns.columns
+    has_quar = "quarantined" in inputs.returns.columns
     by_isin: dict[str, FloatArray] = {}
     traded_by_isin: dict[str, npt.NDArray[np.bool_]] = {}
     close_by_isin: dict[str, FloatArray] = {}
     turnover_by_isin: dict[str, FloatArray] = {}
+    adj_close_by_isin: dict[str, FloatArray] = {}
+    quar_by_isin: dict[str, npt.NDArray[np.bool_]] = {}
     for isin, grp in inputs.returns.group_by("isin", maintain_order=True):
         arr = np.full(n_cal, np.nan)
         traded = np.zeros(n_cal, dtype=bool)
         close = np.full(n_cal, np.nan)
         turnover = np.zeros(n_cal)
+        acl = np.full(n_cal, np.nan)
+        quar = np.zeros(n_cal, dtype=bool)
         vols = grp["volume"].to_list() if has_volume else [1] * grp.height
         closes = grp["close"].to_list() if has_liquidity else [None] * grp.height
         values = grp["value_pln"].to_list() if has_liquidity else [None] * grp.height
-        for d, r, v, c, val in zip(
+        acls = grp["adj_close"].to_list() if has_adj_close else [None] * grp.height
+        quars = grp["quarantined"].to_list() if has_quar else [False] * grp.height
+        for d, r, v, c, val, ac, qf in zip(
             grp["trade_date"].to_list(),
             grp["adj_ret"].to_list(),
             vols,
             closes,
             values,
+            acls,
+            quars,
             strict=True,
         ):
             i = idx.get(d)
@@ -328,10 +353,19 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
                 close[i] = c
             if val is not None and math.isfinite(val):
                 turnover[i] = val
-        by_isin[str(isin[0])] = arr
-        traded_by_isin[str(isin[0])] = traded
-        close_by_isin[str(isin[0])] = close
-        turnover_by_isin[str(isin[0])] = turnover
+            if ac is not None and math.isfinite(ac) and ac > 0:
+                acl[i] = ac
+            if qf:
+                quar[i] = True
+        key_isin = str(isin[0])
+        by_isin[key_isin] = arr
+        traded_by_isin[key_isin] = traded
+        close_by_isin[key_isin] = close
+        turnover_by_isin[key_isin] = turnover
+        if has_adj_close:
+            adj_close_by_isin[key_isin] = acl
+        if has_quar:
+            quar_by_isin[key_isin] = quar
 
     offsets = np.array(list(_offset_range()))
     out: list[EventAR] = []
@@ -363,6 +397,14 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
         mk = np.full(len(offsets), np.nan)
         ret[valid] = ri[p]
         mk[valid] = mkt[p]
+        ev_acl: FloatArray | None = None
+        if has_adj_close:
+            ev_acl = np.full(len(offsets), np.nan)
+            ev_acl[valid] = adj_close_by_isin[row["isin"]][p]
+        ev_quar: npt.NDArray[np.bool_] | None = None
+        if has_quar:
+            ev_quar = np.zeros(len(offsets), dtype=bool)
+            ev_quar[valid] = quar_by_isin[row["isin"]][p]
         entry = entry_offset(row["known_at"], row["event_date"], cal)
         tradable = True
         if 0 <= entry <= MAX_ENTRY_LAG and e + entry < n_cal:
@@ -380,6 +422,8 @@ def compute_event_ars(inputs: StudyInputs) -> list[EventAR]:
                 ret,
                 mk,
                 tradable,
+                ev_acl,
+                ev_quar,
             )
         )
     return out
@@ -396,17 +440,31 @@ def buyable(close: FloatArray, turnover: FloatArray, min_turnover: float = MIN_T
 def _excess(e: EventAR, start: int, end: int) -> float:
     """Compounded stock return minus compounded WIG return over relative days [start, end].
 
-    NaN if any day is unknown. This is what holding the stock against the index earns; unlike
-    a sum of daily differences it does not accumulate bid-ask bounce.
+    NaN if the benchmark has a hole or the stock is still halted/delisted at ``end``. When a
+    stock was temporarily halted mid-window and reopened by ``end`` inside the same calendar
+    segment without a quarantined corporate-action jump, ``adj_close`` bridges the halt so
+    adverse-event halts are not censored from the study.
     """
     i0, i1 = start - PATH_WINDOW[0], end - PATH_WINDOW[0]
     if e.ret is None or e.mkt is None:  # only daily excess returns given: add them up
         seg = e.ar[i0 : i1 + 1]
         return float(seg.sum()) if np.all(np.isfinite(seg)) else math.nan
     r, m = e.ret[i0 : i1 + 1], e.mkt[i0 : i1 + 1]
-    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(m))):
+    if not np.all(np.isfinite(m)):
         return math.nan
-    return float(np.prod(1 + r) - np.prod(1 + m))
+    if np.all(np.isfinite(r)):
+        return float(np.prod(1 + r) - np.prod(1 + m))
+    if (
+        e.adj_close is not None
+        and i0 > 0
+        and math.isfinite(e.adj_close[i0 - 1])
+        and e.adj_close[i0 - 1] > 0
+        and math.isfinite(e.adj_close[i1])
+        and e.adj_close[i1] > 0
+        and (e.quarantined is None or not bool(e.quarantined[i0 : i1 + 1].any()))
+    ):
+        return float(e.adj_close[i1] / e.adj_close[i0 - 1] - np.prod(1 + m))
+    return math.nan
 
 
 def trade_car(e: EventAR, horizon: int) -> float:
@@ -1061,6 +1119,14 @@ def run_study(duckdb_file: Path, work: Path, day: date) -> Path:
     out = work / "gold" / "signal_stats.parquet"
     lake.write_frame(stats, out)
     lake.write_frame(paths, work / "gold" / "car_paths.parquet")
-    lake.write_frame(event_cars(inputs), work / "gold" / "event_cars.parquet")
-    log.info("signal_stats: %d rows, sha256=%s", stats.height, sha256_file(out))
+    cars = event_cars(inputs)
+    lake.write_frame(cars, work / "gold" / "event_cars.parquet")
+    censored = {h: int(cars[f"car_{h}"].is_null().sum()) for h in HORIZONS} if cars.height else {}
+    log.info(
+        "signal_stats: %d rows, sha256=%s, events=%d, censored=%s",
+        stats.height,
+        sha256_file(out),
+        cars.height,
+        censored,
+    )
     return out

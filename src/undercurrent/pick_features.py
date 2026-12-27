@@ -224,9 +224,20 @@ def load_inputs(duckdb_file: Path, as_of: datetime, data_dir: Path | None = None
             "select b.trade_date, b.wig_ret, s.known_at from benchmark_returns b "
             "join benchmark s using (trade_date) where b.wig_ret is not null"
         ).pl()
+        ev_cols = {
+            r[0]
+            for r in con.sql(
+                "select column_name from information_schema.columns where table_name = 'events'"
+            ).fetchall()
+        }
+        ccy_expr = (
+            "insider_currency"
+            if "insider_currency" in ev_cols
+            else "cast(null as varchar) as insider_currency"
+        )
         events = con.sql(
-            "select isin, event_date, signal_type, subtype, insider_side, insider_value, "
-            "known_at from events where isin is not null and event_date is not null"
+            f"select isin, event_date, signal_type, subtype, insider_side, insider_value, "
+            f"{ccy_expr}, known_at from events where isin is not null and event_date is not null"
         ).pl()
         tables = {
             r[0] for r in con.sql("select table_name from information_schema.tables").fetchall()
@@ -295,11 +306,15 @@ def cut_inputs(
         )
     if "insider_value" not in ev.columns:
         ev = ev.with_columns(pl.lit(None, dtype=pl.Float64).alias("insider_value"))
+    if "insider_currency" not in ev.columns:
+        ev = ev.with_columns(pl.lit(None, dtype=pl.String).alias("insider_currency"))
     return PickInputs(
         as_of=as_of,
         prices=cut(prices).sort(["isin", "trade_date"]),
         benchmark=cut(benchmark).sort("trade_date"),
-        events=ev.select("isin", "event_date", "signal_key", "insider_value", "known_at"),
+        events=ev.select(
+            "isin", "event_date", "signal_key", "insider_value", "insider_currency", "known_at"
+        ),
         state=None if state is None else cut(state).sort(["isin", "trade_date"]),
         periodic=None if periodic is None else cut(periodic).sort(["isin", "event_date"]),
         fundamentals=(
@@ -387,11 +402,15 @@ def build_panel(inputs: PickInputs) -> Panel:
     key_to_feature = {k: name for name, keys in NEWS_GROUPS.items() for k in keys}
     insider = np.zeros((n, t_n))
     e = inputs.events
-    for isin, d, key, val in zip(
+    ev_ccys = (
+        e["insider_currency"].to_list() if "insider_currency" in e.columns else [None] * e.height
+    )
+    for isin, d, key, val, ccy in zip(
         e["isin"].to_list(),
         e["event_date"].to_list(),
         e["signal_key"].to_list(),
         e["insider_value"].to_list(),
+        ev_ccys,
         strict=True,
     ):
         row, j = pos.get(isin), idx.get(d)
@@ -400,7 +419,11 @@ def build_panel(inputs: PickInputs) -> Panel:
         feat = key_to_feature.get(key)
         if feat:
             news_daily[feat][row, j] += 1
-        if val is not None and key in ("insider_tx:buy", "insider_tx:sell"):
+        if (
+            val is not None
+            and (ccy is None or ccy.upper() == "PLN")
+            and key in ("insider_tx:buy", "insider_tx:sell")
+        ):
             insider[row, j] += val if key.endswith("buy") else -val
     seg = calendar_segments(cal)
     major_seg = _major_segments(cal)
@@ -705,6 +728,12 @@ def _fundamental_features(panel: Panel, t: int, out: FloatArray, col: dict[str, 
         for i in np.nonzero(fresh & np.isfinite(eps))[0]:
             j_fy = int(np.searchsorted(cal_ords, int(fy_ord[i]), side="right")) - 1
             if (
+                j_fy >= 0
+                and panel.quarantined is not None
+                and bool(panel.quarantined[i, j_fy + 1 : t + 1].any())
+            ):
+                adj_ratio[i] = np.nan
+            elif (
                 j_fy >= 0
                 and panel.seg[j_fy] == panel.seg[t]
                 and math.isfinite(panel.adj_close[i, j_fy])

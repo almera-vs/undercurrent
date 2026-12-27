@@ -49,15 +49,14 @@ jobs:
         run: uv run undercurrent --data-dir data gpw-reports --max "${{ inputs.max || '600' }}"
       - name: ESEF lines from Bankier (supplement)
         if: ${{ !cancelled() && (inputs.bankier || '120') != '0' }}
-        continue-on-error: true
         run: uv run undercurrent --data-dir data esef-bankier --max "${{ inputs.bankier || '120' }}"
-      - name: agreement with ESEF filings (report only)
+      - name: agreement with ESEF filings
         if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: uv run undercurrent --data-dir data gpw-reconcile
+        run: uv run undercurrent --data-dir data gpw-reconcile --min-within-5pct 0.80
       - name: lake size check
+        id: lake
         if: ${{ !cancelled() }}
         run: uv run undercurrent --data-dir data check-lake --max-mb 900
       - name: commit
-        if: always()
+        if: ${{ !cancelled() && steps.lake.outcome != 'failure' }}
         run: scripts/commit_data.sh "periodic reports $(date -u +%F)"

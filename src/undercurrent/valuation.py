@@ -233,10 +233,26 @@ def yields(
 ) -> dict[str, Any]:
     """Market cap and the yields of one stock (GPW first, the annual report as fallback)."""
     cur = report["cur"] if report else {}
+    rep_shares = shares_from_report(cur) if report else None
     shares = gpw.get("shares") if gpw else None
     shares_src = "gpw" if _ok(shares) and shares else None
+    # GPW's indicators table counts only the shares admitted under one ISIN; when a company has
+    # large unlisted registered founder tranches (>25% of total shares), GPW's admitted count
+    # understates total equity shares against consolidated financials. Prefer the report's total
+    # shares when both refer to a comparable period (no intervening reverse split).
+    if (
+        shares_src == "gpw"
+        and rep_shares is not None
+        and shares is not None
+        and float(shares) < 0.75 * rep_shares
+    ):
+        gpw_rep_date = gpw.get("report_date") if gpw else None
+        fy_end = report.get("fiscal_year_end") if report else None
+        if gpw_rep_date is None or fy_end is None or abs((gpw_rep_date - fy_end).days) <= 400:
+            shares = rep_shares
+            shares_src = "report"
     if not shares_src:
-        shares = shares_from_report(cur) if report else None
+        shares = rep_shares
         shares_src = "report" if shares else None
     mcap = float(shares) * close if _ok(shares, close) and shares and close else None
     earnings = None

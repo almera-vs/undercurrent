@@ -593,18 +593,38 @@ def _line(facts: list[dict[str, Any]], concept: str, end: date, cur: str) -> flo
     return _value(facts, concept, end, cur, duration=concept in FLOWS)
 
 
+def _has_nonstandard_duration(facts: list[dict[str, Any]], end: date, cur: str) -> bool:
+    """True when flow facts exist for ``end`` but only outside the 11–13 month fiscal window."""
+    has_annual = False
+    has_other = False
+    for f in facts:
+        start = f["period_start"]
+        if start is None or f["period_end"] != end or f["concept"] not in FLOWS:
+            continue
+        if f["unit"] not in (cur, f"{cur}/xbrli:shares", "xbrli:shares"):
+            continue
+        days = (end - start).days
+        if _YEAR_DAYS[0] <= days <= _YEAR_DAYS[1]:
+            has_annual = True
+            break
+        has_other = True
+    return has_other and not has_annual
+
+
 def statements(facts: pl.DataFrame) -> list[dict[str, Any]]:
     """The latest annual report's lines and its prior-year comparatives, at each filing moment.
 
     One dict per (ISIN, moment a filing arrived): ``isin``, ``known_at``, ``fiscal_year_end``,
-    ``currency``, ``prior_year_end``, and ``cur`` / ``prev`` mapping every line of ``FLOWS``
-    and ``BALANCES`` to its value (None where the filing does not tag it). Read from one
-    filing in one currency, the consolidated report's latest version (``_main_filing``),
-    with the prior year from that filing's own comparatives, as ``snapshots``.
+    ``currency``, ``prior_year_end``, ``nonstandard_period``, and ``cur`` / ``prev`` mapping
+    every line of ``FLOWS`` and ``BALANCES`` to its value (None where the filing does not tag
+    it). Read from one filing in one currency, the consolidated report's latest version
+    (``_main_filing``), with the prior year from that filing's own comparatives, as
+    ``snapshots``.
     """
     out: list[dict[str, Any]] = []
     if not facts.height:
         return out
+    warned: set[tuple[str, date]] = set()
     for (isin,), grp in facts.sort("known_at").group_by(["isin"], maintain_order=True):
         recs = grp.to_dicts()
         for when in sorted({r["known_at"] for r in recs}):
@@ -619,6 +639,14 @@ def statements(facts: pl.DataFrame) -> list[dict[str, Any]]:
             if cur is None:
                 continue
             prior = _prior_end(mine, fy, cur)
+            nonstd = _has_nonstandard_duration(mine, fy, cur)
+            if nonstd and (str(isin), fy) not in warned:
+                warned.add((str(isin), fy))
+                log.info(
+                    "esef %s: non-standard fiscal duration ending %s; annual flow ratios omitted",
+                    isin,
+                    fy,
+                )
             out.append(
                 {
                     "isin": isin,
@@ -626,6 +654,7 @@ def statements(facts: pl.DataFrame) -> list[dict[str, Any]]:
                     "fiscal_year_end": fy,
                     "currency": cur,
                     "prior_year_end": prior,
+                    "nonstandard_period": nonstd,
                     "cur": {c: _line(mine, c, fy, cur) for c in (*FLOWS, *BALANCES)},
                     "prev": {
                         c: (_line(mine, c, prior, cur) if prior else None)

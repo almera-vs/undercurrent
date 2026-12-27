@@ -1,17 +1,22 @@
 name: watchdog
 
 # Freshness SLO guard: send a Telegram alert if the latest nightly run that should have
-# finished (by 20:15 Warsaw time on a weekday) has not succeeded. Which run that is, is
-# worked out from the clock in Python, so a check that GitHub delivers late still checks
-# the right day. GitHub delivers this repository's schedules hours late, so a check is
-# requested every hour and the step only acts between 20:15 and 21:15 Warsaw time.
+# finished (by 20:15 Warsaw time on a weekday) has not succeeded cleanly. Which run that is,
+# is worked out from the clock in Python, so a check that GitHub delivers late still checks
+# the right day. GitHub delivers this repository's schedules 5-7 hours late, so a check is
+# requested every hour and acts from 20:15 through 03:59 Warsaw time, deduplicating alerts
+# per due trading day once sent.
 on:
   schedule:
-    - cron: "20 10-21 * * 1-5"
+    - cron: "20 10-23 * * 1-5"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -23,7 +28,8 @@ jobs:
           MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           hm=$(TZ=Europe/Warsaw date +%H%M)
-          if [ "$MANUAL" = "true" ] || { [ "$hm" -ge 2015 ] && [ "$hm" -lt 2115 ]; }; then
+          hm_num=$((10#$hm))
+          if [ "$MANUAL" = "true" ] || [ "$hm_num" -ge 2015 ] || [ "$hm_num" -lt 400 ]; then
             echo "check=true" >> "$GITHUB_OUTPUT"
           else
             echo "Warsaw time $hm is outside the check window; nothing to do"
@@ -42,9 +48,33 @@ jobs:
         if: steps.window.outputs.check == 'true'
       - run: uv sync --locked --no-dev
         if: steps.window.outputs.check == 'true'
-      - name: alert if stale
+      - id: due
         if: steps.window.outputs.check == 'true'
+        run: |
+          due=$(uv run python -c "from undercurrent import publish; print(publish.expected_run_date(publish.datetime.now(publish.UTC)).isoformat())")
+          stale=$(uv run python -c "from pathlib import Path; from undercurrent import publish; print('true' if publish.is_stale(Path('data')) else 'false')")
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+      - id: seen
+        if: steps.window.outputs.check == 'true' && steps.due.outputs.stale == 'true' && github.event_name != 'workflow_dispatch'
+        uses: actions/cache/restore@v6
+        with:
+          path: .watchdog-alerted
+          key: watchdog-alerted-${{ steps.due.outputs.due }}
+      - name: alert if stale
+        id: alert
+        if: >-
+          steps.window.outputs.check == 'true'
+          && steps.due.outputs.stale == 'true'
+          && (github.event_name == 'workflow_dispatch' || steps.seen.outputs.cache-hit != 'true')
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: uv run undercurrent --data-dir data alert --if-stale
+        run: |
+          uv run undercurrent --data-dir data alert --if-stale
+          printf '%s\n' "${{ steps.due.outputs.due }}" > .watchdog-alerted
+      - uses: actions/cache/save@v6
+        if: steps.alert.outcome == 'success' && github.event_name != 'workflow_dispatch'
+        with:
+          path: .watchdog-alerted
+          key: watchdog-alerted-${{ steps.due.outputs.due }}

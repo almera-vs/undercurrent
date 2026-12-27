@@ -370,16 +370,18 @@ def summarise(forms: list[Form], isin: str | None) -> dict[str, Any]:
         for t in priced:
             by_ccy.setdefault((t.currency or "PLN").upper(), []).append(t)
         if "PLN" in by_ccy:
+            chosen_ccy: str | None = "PLN"
             ccy_txs = by_ccy["PLN"]
         else:
-            ccy_txs = max(
-                by_ccy.values(),
-                key=lambda group: sum(t.volume or 0 for t in group),
+            chosen_ccy, ccy_txs = max(
+                by_ccy.items(),
+                key=lambda item: sum(t.volume or 0 for t in item[1]),
             )
         priced_vol = sum(t.volume or 0 for t in ccy_txs)
         value = sum((t.volume or 0) * (t.price or 0) for t in ccy_txs) or None
         price = value / priced_vol if value and priced_vol else None
     else:
+        chosen_ccy = None
         value = None
         price = None
     dates = [t.trade_date for t in main if t.trade_date]
@@ -391,6 +393,7 @@ def summarise(forms: list[Form], isin: str | None) -> dict[str, Any]:
         "form_volume": vol,
         "form_avg_price": price,
         "form_value": value,
+        "form_currency": chosen_ccy,
         "form_trade_date": min(dates) if dates else None,
         "form_venue": max(set(venues), key=venues.count) if venues else None,
         "form_amendment": any(f.amendment for f in use) if use else None,
@@ -482,6 +485,7 @@ class FormStats:
     written: int = 0
     missing: int = 0
     by_portal: dict[str, int] = field(default_factory=dict)
+    failed_portals: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Plain dict for logging."""
@@ -615,6 +619,12 @@ def catch_up(
         if (clock() - start).total_seconds() > budget_s:
             break
         st = collect_forms(client, root, _month_days(root, m), now=clock())
+        if st.wanted > 0 and "parkiet" in st.failed_portals:
+            log.warning(
+                "insider forms %s: parkiet listing failed; leaving month open for retry",
+                f"{m:%Y-%m}",
+            )
+            continue
         done[m] = {"month": m, "done_at": clock(), "wanted": st.wanted, "matched": st.matched}
         finished.append(done[m])
         log.info("insider forms %s: %s", f"{m:%Y-%m}", st.as_dict())
@@ -682,6 +692,7 @@ def collect_forms(
         except Exception as exc:  # one portal down must not stop the others
             log.warning("portal %s listing failed: %s", p.name, exc)
             candidates[p.name] = []
+            stats.failed_portals.append(p.name)
     by_day: dict[date, list[dict[str, Any]]] = {}
     for r in todo:
         pub = datetime.fromisoformat(r["published_at_local"])
@@ -699,9 +710,16 @@ def collect_forms(
             try:
                 html = client.get(cand.url, use_cache=False).text()
                 links = p.attachments(html, cand.url)[:MAX_PDFS_PER_REPORT]
-                pdfs = [(u, client.get(u, use_cache=False).content) for u in links]
             except Exception as exc:
                 log.info("%s: %s failed: %s", r["report_id"], p.name, exc)
+                continue
+            pdfs: list[tuple[str, bytes]] = []
+            for u in links:
+                try:
+                    pdfs.append((u, client.get(u, use_cache=False).content))
+                except Exception as exc:
+                    log.info("%s: attachment %s failed: %s", r["report_id"], u, exc)
+            if not pdfs:
                 continue
             rows, forms = _form_rows(r, cand, pdfs, now)
             if not forms:
