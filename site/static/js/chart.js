@@ -10,6 +10,93 @@
   'use strict';
   var LW = root.LightweightCharts, I = root.UCIndicators;
 
+  var PREFS_KEY = 'uc_chart_prefs_v1';
+  var RANGE_SESSIONS = { '1m': 21, '3m': 63, '6m': 126, '1y': 250, '3y': 750 };
+
+  function defaultState() {
+    return {
+      adjusted: true,
+      overlays: { sma20: false, sma50: true, sma200: true, bb: false, band: false },
+      panes: { rsi: true, macd: false, atr: false, adx: false, z: true, beta: false, beta_tbsp: false },
+      range: '1y',
+      compare: 'none',
+      markers: { insider_buy: true, insider_sell: true, holder: true, inside: true, cal: true }
+    };
+  }
+
+  function loadPrefs() {
+    var s = defaultState();
+    try {
+      var raw = root.localStorage.getItem(PREFS_KEY);
+      if (!raw) return s;
+      var saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return s;
+      if (typeof saved.adjusted === 'boolean') s.adjusted = saved.adjusted;
+      if (typeof saved.range === 'string') s.range = saved.range;
+      if (typeof saved.compare === 'string') s.compare = saved.compare;
+      ['overlays', 'panes', 'markers'].forEach(function (group) {
+        if (saved[group] && typeof saved[group] === 'object') {
+          Object.keys(s[group]).forEach(function (k) {
+            if (typeof saved[group][k] === 'boolean') s[group][k] = saved[group][k];
+          });
+        }
+      });
+    } catch (e) {
+      /* private browsing or invalid JSON */
+    }
+    return s;
+  }
+
+  function savePrefs(state) {
+    try {
+      root.localStorage.setItem(PREFS_KEY, JSON.stringify({
+        adjusted: state.adjusted,
+        overlays: state.overlays,
+        panes: state.panes,
+        range: state.range,
+        compare: state.compare,
+        markers: state.markers
+      }));
+    } catch (e) {
+      /* private browsing or storage full */
+    }
+  }
+
+  function withAlpha(color, alpha) {
+    var c = String(color || '').trim();
+    if (/^#[0-9a-f]{6}$/i.test(c)) {
+      var r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+      return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
+    }
+    if (/^#[0-9a-f]{3}$/i.test(c)) {
+      var r3 = parseInt(c[1] + c[1], 16), g3 = parseInt(c[2] + c[2], 16), b3 = parseInt(c[3] + c[3], 16);
+      return 'rgba(' + r3 + ', ' + g3 + ', ' + b3 + ', ' + alpha + ')';
+    }
+    var m = c.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+    if (m) return 'rgba(' + m[1] + ', ' + m[2] + ', ' + m[3] + ', ' + alpha + ')';
+    return c;
+  }
+
+  function hasFinite(arr) {
+    if (!arr || !arr.length) return false;
+    for (var i = 0; i < arr.length; i++) {
+      if (isFinite(arr[i])) return true;
+    }
+    return false;
+  }
+
+  function findSectorSeries(market, sectorIndex) {
+    if (!sectorIndex || !market || !market.sectors) return null;
+    var sec = market.sectors;
+    var raw = String(sectorIndex);
+    var withPrefix = raw.indexOf('WIG-') === 0 ? raw : 'WIG-' + raw;
+    var withoutPrefix = raw.indexOf('WIG-') === 0 ? raw.slice(4) : raw;
+    if (hasFinite((sec[withPrefix] || []).map(num))) return { label: withPrefix, data: sec[withPrefix] };
+    if (hasFinite((sec[raw] || []).map(num))) return { label: withPrefix, data: sec[raw] };
+    if (hasFinite((sec[withoutPrefix] || []).map(num))) return { label: withPrefix, data: sec[withoutPrefix] };
+    return null;
+  }
+
   function css(name, fallback) {
     var v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     return v || fallback;
@@ -17,9 +104,10 @@
 
   function theme() {
     return {
-      bg: css('--panel', '#11161d'), text: css('--muted', '#8b97a7'), grid: css('--line', '#1e2630'),
-      up: css('--up', '#3fb68b'), down: css('--down', '#e5534b'), accent: css('--accent', '#5aa9ff'),
-      amber: css('--amber', '#e0a84e'), violet: css('--violet', '#a78bfa'), ink: css('--ink', '#e6edf3')
+      bg: css('--panel', '#161b22'), text: css('--muted', '#b3bcc8'), grid: css('--line', '#2b323d'),
+      up: css('--up', '#6cb6ff'), down: css('--down', '#f0a35e'), accent: css('--accent', '#9fb4d9'),
+      amber: css('--amber', '#e5c07b'), violet: css('--violet', '#c4a7f5'), ink: css('--ink', '#e6e9ee'),
+      good: css('--good', '#5fd3b0')
     };
   }
 
@@ -137,15 +225,28 @@
     var hl = I.fillRange(adj(s.h), adj(s.l), c);
     var gaps = [0];  // blank slots before each session (chart positions = row + gaps)
     for (var i = 1; i < n; i++) gaps.push(gaps[i - 1] + (seg[i] !== seg[i - 1] ? 1 : 0));
+    var cal = (s.cal || []).filter(function (item) {
+      return item && item.length >= 2 && item[0] >= 0 && item[0] < n;
+    });
     return { n: n, pos: pos, times: times, seg: seg, gaps: gaps, o: o, h: hl[0], l: hl[1], c: c,
              tv: s.tv.map(num), s20: s.s20.map(num), beta: s.beta.map(num),
+             beta_tbsp: (s.beta_tbsp || []).map(num),
              z: s.z.map(num),
-             ev: s.ev.map(function (e) { return [e[0], s.kinds[e[1]], e[2], e[3]]; }) };
+             ev: (s.ev || []).map(function (e) { return [e[0], s.kinds[e[1]], e[2], e[3]]; }),
+             cal: cal };
   }
 
   var KIND_COLORS = { insider_tx: 'up', holder_threshold: 'accent', inside_info: 'violet' };
 
-  function markerFor(e, d, t, labels) {
+  function eventMarkerKey(e) {
+    var parts = e[1].split(':'), fam = parts[0], side = parts[1];
+    if (fam === 'insider_tx') return side === 'sell' ? 'insider_sell' : 'insider_buy';
+    if (fam === 'holder_threshold') return 'holder';
+    if (fam === 'inside_info') return 'inside';
+    return 'inside';
+  }
+
+  function markerFor(e, d, t) {
     var kind = e[1], fam = kind.split(':')[0], side = kind.split(':')[1];
     var color = t[KIND_COLORS[fam] || 'text'];
     if (fam === 'insider_tx' && side === 'sell') color = t.down;
@@ -156,45 +257,139 @@
     };
   }
 
+  function calMarkerFor(item, d, t) {
+    var isEx = item[1] === 'ex';
+    return {
+      time: d.times[item[0]], position: 'belowBar', shape: 'square',
+      color: isEx ? t.amber : t.accent, size: 0.7,
+      text: isEx ? 'D' : 'R'
+    };
+  }
+
   // ------------------------------------------------------------------ the stock chart
 
   function stock(el, opts) {
     var labels = opts.labels || {}, t = theme();
-    var state = { adjusted: true, overlays: { sma20: false, sma50: true, sma200: true, bb: false, band: false },
-                  panes: { rsi: true, macd: false, atr: false, adx: false, z: true, beta: false } };
+    var state = loadPrefs();
     var controls = el.querySelector('.chart-controls');
     var host = el.querySelector('.chart-host');
     var legend = el.querySelector('.chart-legend');
     var evList = opts.eventsEl;
-    var market, s, d, chart;
+    var compareSel = controls.querySelector('select[data-compare]');
+    var market, s, d, chart, useFocus = !!opts.focus;
+
+    function syncRangeButtons() {
+      controls.querySelectorAll('button[data-range]').forEach(function (x) {
+        x.setAttribute('aria-pressed', String(x.dataset.range === state.range));
+      });
+    }
 
     controls.querySelectorAll('input[data-overlay]').forEach(function (cb) {
       cb.checked = !!state.overlays[cb.dataset.overlay];
-      cb.addEventListener('change', function () { state.overlays[cb.dataset.overlay] = cb.checked; draw(); });
+      cb.addEventListener('change', function () {
+        state.overlays[cb.dataset.overlay] = cb.checked;
+        savePrefs(state);
+        if (market && s) draw();
+      });
     });
     controls.querySelectorAll('input[data-pane]').forEach(function (cb) {
       cb.checked = !!state.panes[cb.dataset.pane];
-      cb.addEventListener('change', function () { state.panes[cb.dataset.pane] = cb.checked; draw(); });
+      cb.addEventListener('change', function () {
+        state.panes[cb.dataset.pane] = cb.checked;
+        savePrefs(state);
+        if (market && s) draw();
+      });
+    });
+    controls.querySelectorAll('input[data-marker]').forEach(function (cb) {
+      var k = cb.dataset.marker;
+      cb.checked = state.markers[k] !== false;
+      cb.addEventListener('change', function () {
+        state.markers[k] = cb.checked;
+        savePrefs(state);
+        if (market && s) draw();
+      });
     });
     var adjBox = controls.querySelector('input[data-adjusted]');
-    if (adjBox) adjBox.addEventListener('change', function () { state.adjusted = adjBox.checked; draw(); });
+    if (adjBox) {
+      adjBox.checked = !!state.adjusted;
+      adjBox.addEventListener('change', function () {
+        state.adjusted = adjBox.checked;
+        savePrefs(state);
+        if (market && s) draw();
+      });
+    }
+    if (compareSel) {
+      compareSel.value = state.compare;
+      compareSel.addEventListener('change', function () {
+        state.compare = compareSel.value;
+        savePrefs(state);
+        if (market && s) draw();
+      });
+    }
+    syncRangeButtons();
     controls.querySelectorAll('button[data-range]').forEach(function (b) {
       b.addEventListener('click', function () {
-        controls.querySelectorAll('button[data-range]').forEach(function (x) {
-          x.setAttribute('aria-pressed', String(x === b)); });
-        setRange(b.dataset.range);
+        useFocus = false;
+        state.range = b.dataset.range;
+        savePrefs(state);
+        syncRangeButtons();
+        if (market && s && activeCompare()) draw();
+        else setRange(state.range);
       });
     });
 
+    function activeCompare() {
+      if (!market || !s || state.compare === 'none') return null;
+      if (state.compare === 'WIG') {
+        var wig = market.index && market.index.WIG;
+        if (hasFinite((wig || []).map(num))) return { label: labels.compareWig || 'WIG', data: wig };
+        return null;
+      }
+      if (state.compare === 'sector') {
+        var sec = findSectorSeries(market, s.sector_index);
+        if (sec) return { label: labels.compareSector || sec.label, data: sec.data };
+        return null;
+      }
+      return null;
+    }
+
+    function syncAvailability() {
+      if (compareSel && market && s) {
+        var hasWig = hasFinite(((market.index && market.index.WIG) || []).map(num));
+        var secInfo = findSectorSeries(market, s.sector_index);
+        var optWig = compareSel.querySelector('option[value="WIG"]');
+        var optSec = compareSel.querySelector('option[value="sector"]');
+        if (optWig) { optWig.disabled = !hasWig; optWig.hidden = !hasWig; }
+        if (optSec) {
+          optSec.disabled = !secInfo;
+          optSec.hidden = !secInfo;
+          if (secInfo) optSec.textContent = secInfo.label;
+        }
+        compareSel.value = (state.compare === 'WIG' && hasWig) || (state.compare === 'sector' && secInfo)
+          ? state.compare : 'none';
+      }
+      var tbspCb = controls.querySelector('input[data-pane="beta_tbsp"]');
+      if (tbspCb && s) {
+        tbspCb.disabled = !hasFinite((s.beta_tbsp || []).map(num));
+      }
+    }
+
+    function rangeStartIndex(r) {
+      var sessions = RANGE_SESSIONS[r];
+      if (!sessions || !d.n) return 0;
+      return Math.max(0, d.n - sessions);
+    }
+
     function setRange(r) {
       if (!chart || !d.n) return;
-      var sessions = { '1m': 21, '3m': 63, '6m': 126, '1y': 250, '3y': 750 }[r];
+      var sessions = RANGE_SESSIONS[r];
       var last = d.n - 1 + (d.n ? d.gaps[d.n - 1] : 0);
       if (!sessions) { chart.timeScale().fitContent(); return; }
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, last - sessions), to: last + 2 });
     }
 
     function draw() {
+      t = theme();
       if (chart) chart.remove();
       d = stockData(market, s, state.adjusted);
       chart = LW.createChart(host, baseOptions(t, opts.height || 520));
@@ -209,7 +404,7 @@
       vol.setData(gapped(d.times.map(function (tm, i) {
         var prev = i && d.seg[i] === d.seg[i - 1] ? d.c[i - 1] : d.o[i];
         return { time: tm, value: isFinite(d.tv[i]) ? d.tv[i] * 1000 : 0,
-                 color: (d.c[i] >= prev ? t.up : t.down) + '55' }; }), d.seg));
+                 color: withAlpha(d.c[i] >= prev ? t.up : t.down, 0.33) }; }), d.seg));
 
       var thin = { lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false };
       function overlay(values, color, extra) {
@@ -233,11 +428,34 @@
           lo.push(ok ? d.c[j] * Math.exp(-d.s20[j]) : NaN);
           hi.push(ok ? d.c[j] * Math.exp(d.s20[j]) : NaN);
         }
-        overlay(lo, t.ink + '66', { lineStyle: 1 }); overlay(hi, t.ink + '66', { lineStyle: 1 });
+        overlay(lo, withAlpha(t.ink, 0.4), { lineStyle: 1 }); overlay(hi, withAlpha(t.ink, 0.4), { lineStyle: 1 });
+      }
+
+      // Optional comparison benchmark rebased to the stock's close at range start
+      var cmp = activeCompare(), cmpVals = null, cmpAnchor = -1, cmpRaw = null;
+      if (cmp) {
+        cmpRaw = d.pos.map(function (p) { return num(cmp.data[p]); });
+        var startIdx = rangeStartIndex(state.range);
+        if (useFocus) {
+          var fi = d.times.indexOf(opts.focus);
+          if (fi < 0) { for (fi = 0; fi < d.n && d.times[fi] < opts.focus; fi++); }
+          startIdx = Math.max(0, Math.min(fi, d.n - 1) - 60);
+        }
+        for (var ci = startIdx; ci < d.n; ci++) {
+          if (isFinite(d.c[ci]) && d.c[ci] > 0 && isFinite(cmpRaw[ci]) && cmpRaw[ci] > 0) {
+            cmpAnchor = ci;
+            break;
+          }
+        }
+        if (cmpAnchor >= 0) {
+          var scale = d.c[cmpAnchor] / cmpRaw[cmpAnchor];
+          cmpVals = cmpRaw.map(function (v) { return isFinite(v) && v > 0 ? v * scale : NaN; });
+          overlay(cmpVals, withAlpha(t.ink, 0.78), { lineWidth: 2, lineStyle: 2 });
+        }
       }
 
       var pane = 0;
-      function addPane(stretch) { pane += 1; return pane; }
+      function addPane() { pane += 1; return pane; }
       var paneSeries = [];
       if (state.panes.rsi) {
         var p = addPane();
@@ -251,7 +469,7 @@
         var pm = addPane(), m = I.macd(d.c, d.seg);
         var hist = chart.addSeries(LW.HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, pm);
         hist.setData(gapped(d.times.map(function (tm, i) {
-          return isFinite(m[2][i]) ? { time: tm, value: m[2][i], color: (m[2][i] >= 0 ? t.up : t.down) + '88' } : { time: tm }; }), d.seg));
+          return isFinite(m[2][i]) ? { time: tm, value: m[2][i], color: withAlpha(m[2][i] >= 0 ? t.up : t.down, 0.55) } : { time: tm }; }), d.seg));
         addLine(chart, LW.LineSeries, Object.assign({ color: t.accent }, thin), pm, m[0], d.times, d.seg);
         addLine(chart, LW.LineSeries, Object.assign({ color: t.amber }, thin), pm, m[1], d.times, d.seg);
         paneSeries.push(['MACD', hist]);
@@ -276,7 +494,7 @@
         var zs = chart.addSeries(LW.HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, pz);
         zs.setData(gapped(d.times.map(function (tm, i) {
           var z = d.z[i];
-          return isFinite(z) ? { time: tm, value: z, color: Math.abs(z) >= 3 ? (z > 0 ? t.up : t.down) : t.text + '66' } : { time: tm }; }), d.seg));
+          return isFinite(z) ? { time: tm, value: z, color: Math.abs(z) >= 3 ? (z > 0 ? t.up : t.down) : withAlpha(t.text, 0.4) } : { time: tm }; }), d.seg));
         paneSeries.push([labels.surprise || 'Surprise σ', zs]);
       }
       if (state.panes.beta) {
@@ -285,15 +503,28 @@
                          d.beta, d.times, d.seg);
         paneSeries.push([labels.beta || 'Beta to WIG', bs]);
       }
+      if (state.panes.beta_tbsp && hasFinite(d.beta_tbsp)) {
+        var pt = addPane();
+        var bt = addLine(chart, LW.LineSeries, Object.assign({ color: t.amber }, thin), pt,
+                         d.beta_tbsp, d.times, d.seg);
+        bt.createPriceLine({ price: 0, color: t.grid, lineStyle: 2, axisLabelVisible: false });
+        paneSeries.push([labels.betaTbsp || 'Beta to TBSP', bt]);
+      }
       var panes = chart.panes();
       if (panes.length > 1) {
         panes[0].setStretchFactor(3);
-        for (var k = 1; k < panes.length; k++) panes[k].setStretchFactor(1);
+        for (var pk = 1; pk < panes.length; pk++) panes[pk].setStretchFactor(1);
       }
 
-      var marks = d.ev.filter(function (e) { return e[0] < d.n; })
-        .map(function (e) { return markerFor(e, d, t, labels); });
+      var marks = d.ev.filter(function (e) {
+        return e[0] < d.n && state.markers[eventMarkerKey(e)] !== false;
+      }).map(function (e) { return markerFor(e, d, t); });
+      if (state.markers.cal !== false && d.cal.length) {
+        d.cal.forEach(function (item) { marks.push(calMarkerFor(item, d, t)); });
+      }
+      marks.sort(function (a, b) { return a.time < b.time ? -1 : a.time > b.time ? 1 : 0; });
       LW.createSeriesMarkers(candles, marks);
+
       chart.subscribeClick(function (param) {
         var id = param.hoveredObjectId;
         if (!id || typeof id !== 'string') return;
@@ -306,7 +537,28 @@
       function showLegend(i) {
         if (i === undefined || i < 0) i = d.n - 1;
         var prev = i > 0 && d.seg[i] === d.seg[i - 1] ? d.c[i - 1] : NaN;
-        var evHere = d.ev.filter(function (e) { return e[0] === i; });
+        var evHere = d.ev.filter(function (e) {
+          return e[0] === i && state.markers[eventMarkerKey(e)] !== false;
+        });
+        var calHere = state.markers.cal !== false
+          ? d.cal.filter(function (item) { return item[0] === i; }) : [];
+        var cmpHtml = '';
+        if (cmp && cmpAnchor >= 0 && isFinite(cmpRaw[i]) && cmpRaw[i] > 0 && isFinite(d.c[i]) && d.c[cmpAnchor] > 0) {
+          var bRet = cmpRaw[i] / cmpRaw[cmpAnchor] - 1;
+          var sRet = d.c[i] / d.c[cmpAnchor] - 1;
+          cmpHtml = ' <span>' + esc(cmp.label) + ' <b class="mono ' + (bRet >= 0 ? 'up' : 'down') + '">' +
+            pct(bRet, 1) + '</b> <span class="muted">(' + esc(labels.vs || 'rel.') + ' ' +
+            pct(sRet - bRet, 1) + ')</span></span>';
+        }
+        var evBits = evHere.map(function (e) {
+          return '<span class="chip chip-mini chip-' + e[1].split(':')[0] + '">' +
+            esc((labels.kinds || {})[e[1]] || e[1]) + '</span> ' + esc(e[2]);
+        }).concat(calHere.map(function (item) {
+          var isEx = item[1] === 'ex';
+          var tag = isEx ? (labels.exDiv || 'Ex-dividend') : (labels.results || 'Results');
+          return '<span class="chip chip-mini ' + (isEx ? 'cal-ex' : 'cal-results') + '">' +
+            esc(tag) + '</span> ' + esc(item[2] || '');
+        }));
         legend.innerHTML =
           '<span class="mono">' + d.times[i] + '</span>' +
           ' <span>O <b class="mono">' + fmt(d.o[i], 2) + '</b></span>' +
@@ -316,17 +568,15 @@
           ' <b class="mono ' + (isFinite(prev) ? (d.c[i] >= prev ? 'up' : 'down') : '') + '">' + pct(d.c[i] / prev - 1, 2) + '</b>' +
           ' <span>' + (labels.turnover || 'Turnover') + ' <b class="mono">' + fmt(d.tv[i], 0) + ' k</b></span>' +
           (isFinite(d.z[i]) ? ' <span>' + (labels.surprise || 'Surprise') + ' <b class="mono">' + fmt(d.z[i], 1) + 'σ</b></span>' : '') +
-          (evHere.length ? '<span class="legend-ev">' + evHere.map(function (e) {
-            return '<span class="chip chip-mini">' + esc((labels.kinds || {})[e[1]] || e[1]) + '</span> ' + esc(e[2]);
-          }).join('<br>') + '</span>' : '');
+          cmpHtml +
+          (evBits.length ? '<span class="legend-ev">' + evBits.join('<br>') + '</span>' : '');
       }
       chart.subscribeCrosshairMove(function (param) {
         showLegend(param && param.time !== undefined ? byTime[param.time] : undefined);
       });
       showLegend();
-      var pressed = controls.querySelector('button[data-range][aria-pressed="true"]');
-      if (opts.focus) focusOn(opts.focus);
-      else setRange(pressed ? pressed.dataset.range : '1y');
+      if (useFocus) focusOn(opts.focus);
+      else setRange(state.range || '1y');
     }
 
     function focusOn(day) {
@@ -348,9 +598,14 @@
       }).join('');
     }
 
+    root.addEventListener('uc-theme-change', function () {
+      if (market && s) draw();
+    });
+
     host.setAttribute('aria-busy', 'true');
     Promise.all([getJSON(opts.marketUrl), getJSON(opts.stockUrl)]).then(function (res) {
       market = res[0]; s = res[1];
+      syncAvailability();
       draw();
       renderEvents();
       host.removeAttribute('aria-busy');
@@ -369,33 +624,52 @@
   // ------------------------------------------------------------------ the market chart
 
   function market(el, opts) {
-    var t = theme(), labels = opts.labels || {};
-    getJSON(opts.marketUrl).then(function (m) {
-      var chart = LW.createChart(el, baseOptions(t, opts.height || 380));
-      var wig = m.index.WIG || [], seg = expandSteps(m.seg, m.cal.length);
+    var labels = opts.labels || {}, mData = null, chart = null;
+
+    function drawMarket() {
+      var t = theme(), savedRange = null;
+      if (chart) {
+        try { savedRange = chart.timeScale().getVisibleLogicalRange(); } catch (e) { /* ignore */ }
+        chart.remove();
+      }
+      chart = LW.createChart(el, baseOptions(t, opts.height || 380));
+      var wig = mData.index.WIG || [], seg = expandSteps(mData.seg, mData.cal.length);
       addLine(chart, LW.AreaSeries, {
-        lineColor: t.accent, topColor: t.accent + '44', bottomColor: t.accent + '05', lineWidth: 2,
-        priceLineVisible: false }, 0, wig.map(num), m.cal, seg);
+        lineColor: t.accent, topColor: withAlpha(t.accent, 0.27), bottomColor: withAlpha(t.accent, 0.02),
+        lineWidth: 2, priceLineVisible: false }, 0, wig.map(num), mData.cal, seg);
       var stress = chart.addSeries(LW.HistogramSeries, {
         priceLineVisible: false, lastValueVisible: false, priceFormat: { type: 'percent' } }, 1);
-      stress.setData(gapped(m.cal.map(function (tm, i) {
-        var v = num(m.regime[i]);
-        return isFinite(v) ? { time: tm, value: v * 100, color: v > 0.5 ? t.down + 'aa' : t.text + '44' } : { time: tm };
+      stress.setData(gapped(mData.cal.map(function (tm, i) {
+        var v = num(mData.regime[i]);
+        return isFinite(v) ? { time: tm, value: v * 100, color: withAlpha(v > 0.5 ? t.down : t.text, v > 0.5 ? 0.67 : 0.27) } : { time: tm };
       }), seg));
-      var b = m.breadth;
+      var b = mData.breadth;
       addLine(chart, LW.LineSeries, {
         color: t.amber, lineWidth: 1, priceLineVisible: false, lastValueVisible: true,
         priceFormat: { type: 'percent' } }, 2,
-        b.n200.map(function (n, i) { return n >= 20 ? 100 * b.above200[i] / n : NaN; }), m.cal, seg);
+        b.n200.map(function (n, i) { return n >= 20 ? 100 * b.above200[i] / n : NaN; }), mData.cal, seg);
       var panes = chart.panes();
       panes[0].setStretchFactor(4); panes[1].setStretchFactor(1); panes[2].setStretchFactor(1.4);
-      var n = m.cal.length;
-      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 500), to: n + 2 });
+      var n = mData.cal.length;
+      if (savedRange && isFinite(savedRange.from) && isFinite(savedRange.to)) {
+        chart.timeScale().setVisibleLogicalRange(savedRange);
+      } else {
+        chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 500), to: n + 2 });
+      }
       if (opts.legendEl) {
         opts.legendEl.innerHTML = '<span class="key key-wig"></span> WIG · <span class="key key-stress"></span> ' +
           esc(labels.stress || 'stress probability') + ' · <span class="key key-breadth"></span> ' +
           esc(labels.breadth || 'share above SMA200');
       }
+    }
+
+    root.addEventListener('uc-theme-change', function () {
+      if (mData) drawMarket();
+    });
+
+    getJSON(opts.marketUrl).then(function (m) {
+      mData = m;
+      drawMarket();
     }).catch(function (err) {
       el.innerHTML = '<p class="muted">' + esc(labels.loadError || 'Chart data could not be loaded.') + '</p>';
       if (root.console) console.error(err);

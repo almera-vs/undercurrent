@@ -93,6 +93,14 @@ TERMS: dict[str, tuple[str, str, str, str]] = {
         "Beta: how many per cent the price usually moves when WIG moves 1%. Above 1 the "
         "stock moves more than the market, below 1 less.",
     ),
+    "beta_tbsp": (
+        "β obligacji (TBSP)",
+        "Wrażliwość kursu akcji na indeks polskich obligacji skarbowych TBSP: o ile procent "
+        "zwykle zmienia się akcja, gdy TBSP zmienia się o 1%.",
+        "Bond beta (TBSP)",
+        "Sensitivity of the stock to the Polish Treasury Bond Index (TBSP): how many per cent "
+        "the price usually moves when TBSP moves 1%.",
+    ),
     "surprise": (
         "Niespodzianka",
         "Ruch kursu, którego nie tłumaczy rynek, w odchyleniach standardowych (σ). Ponad "
@@ -475,6 +483,7 @@ HOW: dict[str, str] = {
     "band": "sigma",
     "vol_pct": "var",
     "beta": "beta",
+    "beta_tbsp": "beta",
     "surprise": "surprise",
     "var": "var",
     "es": "var",

@@ -25,6 +25,7 @@ reference`` recovers the amount the market adjusted for (:func:`check_against_ex
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -785,6 +786,46 @@ def run_calendar(duckdb_file: Path, work: Path, day: date) -> Path:
 # --------------------------------------------------------------------------- site context
 
 HORIZON_DAYS = 45
+HISTORY_LIMIT = 10
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        x = float(val)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _checked_lookup(gold: Path) -> dict[tuple[str, date], dict[str, Any]]:
+    path = gold / GOLD["checked"]
+    if not path.exists():
+        return {}
+    df = pl.read_parquet(path)
+    if df.is_empty() or "isin" not in df.columns or "ex_date" not in df.columns:
+        return {}
+    out: dict[tuple[str, date], dict[str, Any]] = {}
+    for r in df.iter_rows(named=True):
+        if r["isin"] is None or r["ex_date"] is None:
+            continue
+        key = (str(r["isin"]), r["ex_date"])
+        prev = out.get(key)
+        if prev is None or (r.get("agrees") is True and prev.get("agrees") is not True):
+            out[key] = r
+    return out
+
+
+def _period_marker_label(period: str, fiscal_year: int | None) -> str:
+    tag = "FY" if period == "annual" else period.upper()
+    return f"{tag} {fiscal_year}" if fiscal_year is not None else tag
+
+
+def _ex_marker_label(dps: float | None, currency: str) -> str:
+    if dps is not None:
+        return f"Ex-div {dps:.2f} {currency}"
+    return "Ex-div"
 
 
 def context(
@@ -803,6 +844,7 @@ def context(
     divs = pl.read_parquet(gold / GOLD["dividends"])
     meets = pl.read_parquet(gold / GOLD["meetings"])
     sched = pl.read_parquet(gold / GOLD["report_dates"])
+    checked_by_key = _checked_lookup(gold)
     stats = json.loads((gold / STATS_FILE).read_text(encoding="utf-8"))
     until = day + timedelta(days=HORIZON_DAYS)
     entries: list[dict[str, Any]] = []
@@ -814,22 +856,110 @@ def context(
         entries.append({"date": when, "kind": kind, "isin": isin, "stock": st, **kw})
 
     dividends = []
+    history_by_isin: dict[str, list[dict[str, Any]]] = {}
+    upcoming_ex_isins: set[str] = set()
+    markers_by_isin: dict[str, list[dict[str, Any]]] = {}
+    seen_markers: dict[str, set[tuple[date, str, str]]] = {}
+
+    def add_marker(isin: str, when: date | None, kind: str, label: str) -> None:
+        if when is None:
+            return
+        seen = seen_markers.setdefault(isin, set())
+        key = (when, kind, label)
+        if key in seen:
+            return
+        seen.add(key)
+        markers_by_isin.setdefault(isin, []).append({"date": when, "kind": kind, "label": label})
+
     if not divs.is_empty():
         for r in divs.filter(pl.col("stage") != "none").iter_rows(named=True):
-            close = closes.get(r["isin"])
-            dy = r["dps"] / close if r["dps"] and close and r["currency"] == "PLN" else None
+            isin = str(r["isin"])
+            ccy = str(r.get("currency") or "PLN")
+            dps = _finite_float(r.get("dps"))
+            ex_d: date | None = r.get("ex_date")
+            pay_d: date | None = r.get("pay_date")
+            pub_d: date | None = r.get("published")
+            close = closes.get(isin)
+            dy = dps / close if dps and close and ccy == "PLN" else None
             row = {**r, "yield": dy}
-            add(r["isin"], r["ex_date"], "ex", div=row)
-            add(r["isin"], r["pay_date"], "pay", div=row)
-            if r["isin"] in stocks and (
-                (r["ex_date"] and r["ex_date"] > day)
-                or (r["ex_date"] is None and r["pay_date"] and r["pay_date"] > day)
+            add(isin, ex_d, "ex", div=row)
+            add(isin, pay_d, "pay", div=row)
+            if isin in stocks and (
+                (ex_d and ex_d > day) or (ex_d is None and pay_d and pay_d > day)
             ):
-                dividends.append({**row, "stock": stocks[r["isin"]]})
+                dividends.append({**row, "stock": stocks[isin]})
+            if ex_d is not None and day < ex_d <= until:
+                upcoming_ex_isins.add(isin)
+            if ex_d is not None:
+                add_marker(isin, ex_d, "ex", _ex_marker_label(dps, ccy))
+            if (ex_d is not None and ex_d <= day) or (pay_d is not None and pay_d <= day):
+                chk = checked_by_key.get((isin, ex_d)) if ex_d is not None else None
+                hist_yield: float | None = dy
+                drop_ratio: float | None = None
+                agrees: bool | None = None
+                if chk is not None:
+                    prev_close = _finite_float(chk.get("prev_close"))
+                    if (
+                        ccy == "PLN"
+                        and dps is not None
+                        and prev_close is not None
+                        and prev_close > 0
+                    ):
+                        hist_yield = dps / prev_close
+                    elif (
+                        ccy == "PLN" and (chk_yield := _finite_float(chk.get("yield_"))) is not None
+                    ):
+                        hist_yield = chk_yield
+                    if dps is not None and dps > 0:
+                        if (dr := _finite_float(chk.get("drop_ratio"))) is not None:
+                            drop_ratio = dr
+                        elif (drop_val := _finite_float(chk.get("drop"))) is not None:
+                            drop_ratio = drop_val / dps
+                        elif (
+                            prev_close is not None
+                            and (chk_close := _finite_float(chk.get("close"))) is not None
+                        ):
+                            drop_ratio = (prev_close - chk_close) / dps
+                    if chk.get("agrees") is not None:
+                        agrees = bool(chk["agrees"])
+                if ex_d is not None:
+                    year = ex_d.year
+                elif pay_d is not None:
+                    year = pay_d.year
+                else:
+                    year = pub_d.year if pub_d is not None else day.year
+                history_by_isin.setdefault(isin, []).append(
+                    {
+                        "year": year,
+                        "dps": dps,
+                        "currency": ccy,
+                        "ex_date": ex_d,
+                        "pay_date": pay_d,
+                        "stage": str(r["stage"]),
+                        "yield": hist_yield,
+                        "drop_ratio": drop_ratio,
+                        "agrees": agrees,
+                    }
+                )
+    for isin, items in history_by_isin.items():
+        items.sort(
+            key=lambda d: (d["ex_date"] or d["pay_date"] or date.min, d["pay_date"] or date.min),
+            reverse=True,
+        )
+        history_by_isin[isin] = items[:HISTORY_LIMIT]
     if not meets.is_empty():
         for r in meets.filter(pl.col("status") == "convened").iter_rows(named=True):
             add(r["isin"], r["meeting_date"], r["kind"], report_id=r["report_id"])
     if not sched.is_empty():
+        for r in sched.iter_rows(named=True):
+            if r.get("isin") is None or r.get("report_date") is None:
+                continue
+            add_marker(
+                str(r["isin"]),
+                r["report_date"],
+                "results",
+                _period_marker_label(str(r["period"]), r.get("fiscal_year")),
+            )
         fresh = sched.filter((pl.col("published") >= day - timedelta(days=460)) & ~pl.col("done"))
         for r in fresh.iter_rows(named=True):
             add(
@@ -840,6 +970,8 @@ def context(
                 fiscal_year=r["fiscal_year"],
                 report_id=r["report_id"],
             )
+    for markers in markers_by_isin.values():
+        markers.sort(key=lambda m: (m["date"], 0 if m["kind"] == "ex" else 1, m["label"]))
     entries.sort(key=lambda e: (e["date"], KIND_ORDER.get(e["kind"], 9), e["stock"]["ticker"]))
     dividends.sort(key=lambda d: (d["ex_date"] or d["pay_date"], d["stock"]["ticker"]))
     days: list[dict[str, Any]] = []
@@ -858,6 +990,9 @@ def context(
         "counts": counts,
         "stats": stats,
         "until": until,
+        "history_by_isin": history_by_isin,
+        "upcoming_ex_isins": upcoming_ex_isins,
+        "markers_by_isin": markers_by_isin,
     }
 
 

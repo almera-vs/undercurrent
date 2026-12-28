@@ -26,6 +26,7 @@ for the latest ``TITLED_EVENTS`` only (the page lists those; older markers keep 
 from __future__ import annotations
 
 import bisect
+import csv
 import json
 import logging
 import math
@@ -56,6 +57,9 @@ FUND_STALE_DAYS = 550  # as pick_features: an annual report older than this is n
 TITLE_CHARS = 90
 TITLED_EVENTS = 60  # the latest events keep their titles; older ones only a kind and link
 STAGING = "site_data"
+SECTOR_INDEX_CSV = Path(__file__).resolve().parents[2] / "seeds" / "sector_index.csv"
+MIN_EXACT_PEERS = 3
+PEERS_MAX = 6
 
 
 @dataclass
@@ -69,6 +73,7 @@ class ToolData:
     market: dict[str, Any] = field(default_factory=dict)
     risk: dict[str, dict[str, Any]] = field(default_factory=dict)  # risk.profile per ISIN
     valuation: dict[str, dict[str, Any]] = field(default_factory=dict)  # per ISIN, listed GPW
+    peers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # per ISIN, up to 6 peers
 
     @property
     def slug_by_isin(self) -> dict[str, str]:
@@ -77,6 +82,49 @@ class ToolData:
 
 
 # --------------------------------------------------------------------------- helpers
+
+
+def _load_sector_index_map(path: Path | None = None) -> dict[int, str]:
+    """Load ``sector_code -> index_name`` from ``seeds/sector_index.csv``."""
+    csv_path = SECTOR_INDEX_CSV if path is None else path
+    if not csv_path.is_file():
+        return {}
+    out: dict[int, str] = {}
+    with csv_path.open(encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            raw_code = (row.get("sector_code") or "").strip()
+            index_name = (row.get("index_name") or "").strip().upper()
+            if not raw_code or not index_name:
+                continue
+            try:
+                out[int(raw_code)] = index_name
+            except ValueError:
+                continue
+    return out
+
+
+def _sector_index_key(sector_code: int | None, index_map: dict[int, str]) -> str | None:
+    """Short sector index key (e.g. ``"BANKI"``) for ``sector_code``, or None."""
+    if sector_code is None:
+        return None
+    name = index_map.get(int(sector_code))
+    return name.removeprefix("WIG-") if name else None
+
+
+def _map_calendar_markers(markers: list[dict[str, Any]], dates: list[date]) -> list[list[Any]]:
+    """Map calendar markers ``{date, kind, label}`` onto chart row indices."""
+    if not markers or not dates:
+        return []
+    out: list[list[Any]] = []
+    for m in markers:
+        m_date = m.get("date")
+        if not isinstance(m_date, date):
+            continue
+        row = bisect.bisect_right(dates, m_date) - 1
+        if 0 <= row < len(dates):
+            out.append([row, str(m.get("kind") or ""), str(m.get("label") or "")])
+    out.sort(key=lambda item: int(item[0]))
+    return out
 
 
 def _r(x: Any, digits: int = 4) -> float | None:
@@ -159,13 +207,16 @@ def _add_valuation(
         str, tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]
     ]
     | None = None,
+    sector_index_map: dict[int, str] | None = None,
 ) -> None:
     """Valuation of every listed main-market stock (``valuation.py``).
 
-    Into the screener rows and ``tool.valuation``; peers are ranked among these stocks.
+    Into the screener rows, ``tool.valuation`` and ``tool.peers``; peers are ranked among
+    these stocks.
     """
     from undercurrent import esef
 
+    index_map = _load_sector_index_map() if sector_index_map is None else sector_index_map
     reports: dict[str, list[dict[str, Any]]] = {}
     if facts is not None and facts.height:
         for st in esef.statements(facts):
@@ -237,7 +288,14 @@ def _add_valuation(
         row = screener.get(r["isin"])
         if row is None:
             continue
+        raw_code = detail["sector_code"]
+        sector_code = int(raw_code) if raw_code is not None else None
+        idx_key = _sector_index_key(sector_code, index_map)
         row |= {
+            "sector": detail["sector"],
+            "sector_group": valuation.sector_group(detail["sector"]),
+            "sector_code": sector_code,
+            "sector_index": idx_key,
             "mcap": _r(detail["market_cap"]),
             "pe": _r(detail["pe"], 3),
             "pbv": _r(detail["pbv"], 3),
@@ -253,6 +311,86 @@ def _add_valuation(
             row["presets"].append("quality")
         if z and z["zone"] == "distress":
             row["presets"].append("distress")
+
+    _build_peers(tool, rows, screener)
+
+
+def _build_peers(
+    tool: ToolData,
+    rows: list[dict[str, Any]],
+    screener: dict[str, dict[str, Any]],
+) -> None:
+    """Populate ``tool.peers`` with up to ``PEERS_MAX`` listed main-market peers per stock."""
+    candidates: list[dict[str, Any]] = []
+    for r in rows:
+        isin = str(r["isin"])
+        row = screener.get(isin)
+        if row is None:
+            continue
+        detail = tool.valuation[isin]
+        raw_code = detail["sector_code"]
+        sector_code = int(raw_code) if raw_code is not None else None
+        s_group = valuation.sector_group(detail["sector"])
+        raw_mcap = detail["market_cap"]
+        mcap_sort = (
+            float(raw_mcap) if raw_mcap is not None and math.isfinite(float(raw_mcap)) else None
+        )
+        candidates.append(
+            {
+                "isin": isin,
+                "sector_code": sector_code,
+                "sector_group": s_group,
+                "mcap_sort": mcap_sort,
+                "peer": {
+                    "isin": isin,
+                    "ticker": str(row["ticker"] or ""),
+                    "name": str(row["name"] or ""),
+                    "slug": str(row["slug"]),
+                    "close": row["close"],
+                    "x20": row["x20"],
+                    "mcap": row["mcap"],
+                    "pe": row["pe"],
+                    "pbv": row["pbv"],
+                    "dy": row["dy"],
+                    "fcfy": row["fcfy"],
+                    "value": row["value"],
+                    "fscore": row["fscore"],
+                    "logo": row.get("logo"),
+                    "hue": row.get("hue"),
+                },
+            }
+        )
+    by_code: dict[int, list[dict[str, Any]]] = {}
+    by_group: dict[str, list[dict[str, Any]]] = {}
+    for c in candidates:
+        if c["sector_code"] is not None:
+            by_code.setdefault(c["sector_code"], []).append(c)
+        if c["sector_group"] is not None:
+            by_group.setdefault(c["sector_group"], []).append(c)
+    for c in candidates:
+        code = c["sector_code"]
+        group = c["sector_group"]
+        if code is None and group is None:
+            continue
+        isin = c["isin"]
+        code_peers = (
+            [p for p in by_code.get(code, []) if p["isin"] != isin] if code is not None else []
+        )
+        pool = code_peers
+        if len(code_peers) < MIN_EXACT_PEERS and group is not None:
+            group_peers = [p for p in by_group.get(group, []) if p["isin"] != isin]
+            if len(group_peers) > len(code_peers):
+                pool = group_peers
+        if not pool:
+            continue
+        pool.sort(
+            key=lambda p: (
+                p["mcap_sort"] is None,
+                -(p["mcap_sort"] or 0.0),
+                str(p["peer"]["ticker"]),
+            )
+        )
+        tool.peers[isin] = [p["peer"] for p in pool[:PEERS_MAX]]
 
 
 def _risk_json(rk: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -399,8 +537,11 @@ def _read(work: Path, day: date) -> dict[str, Any]:
     state_path = work / "gold" / "market_state.parquet"
     state = None
     if state_path.exists():
+        avail = set(pl.scan_parquet(state_path).collect_schema().names())
         cols = ["isin", "trade_date", "sigma", "sigma_20", "beta_wig", "surprise", "regime_stress"]
         cols += ["liquidity_tier", "median_turnover", "cost", "signal_effect"]
+        if "beta_tbsp" in avail:
+            cols.append("beta_tbsp")
         state = (
             pl.scan_parquet(state_path).select(cols).filter(pl.col("trade_date") <= day).collect()
         )
@@ -505,17 +646,30 @@ def build(
     forecast: dict[str, dict[str, Any]] | None = None,
     indicators: pl.DataFrame | None = None,
     logos: dict[str, str] | None = None,
+    upcoming_ex_isins: set[str] | None = None,
+    calendar_markers: dict[str, list[dict[str, Any]]] | None = None,
 ) -> ToolData:
     """Write the analysis pages' JSON into ``work/site_data`` and return what pages need.
 
     ``pages``: report IDs that have an event page (their markers link to it); ``forecast``:
     the forecast per ISIN (``publish._forecast_rows``); ``indicators``: GPW's latest
     indicators per ISIN (``indicators.latest``) for the valuation; ``logos``: each ISIN's
-    icon file under the site's ``logos/`` (``logos.read_logos``).
+    icon file under the site's ``logos/`` (``logos.read_logos``); ``upcoming_ex_isins``:
+    ISINs with an upcoming ex-dividend date (tagged with preset ``"div_soon"``);
+    ``calendar_markers``: per-ISIN list of ``{date, kind, label}`` chart markers.
     """
     pages = pages or set()
     forecast = forecast or {}
     logos = logos or {}
+    upcoming_ex_isins = upcoming_ex_isins or set()
+    calendar_markers = calendar_markers or {}
+    sector_index_map = _load_sector_index_map()
+    sector_code_by_isin: dict[str, int] = {}
+    if indicators is not None and indicators.height and "sector_code" in indicators.columns:
+        for ind_row in indicators.select("isin", "sector_code").iter_rows(named=True):
+            sc = ind_row["sector_code"]
+            if ind_row["isin"] is not None and sc is not None:
+                sector_code_by_isin[str(ind_row["isin"])] = int(sc)
     src = _read(work, day)
     staging = work / STAGING
     stocks_dir = staging / "stocks"
@@ -605,17 +759,25 @@ def build(
         name = names.get(isin) or g["short_name"][-1] or ticker
 
         stt = state_by.get(isin)
-        cols = {"s20": np.full(len(pos), np.nan), "beta": np.full(len(pos), np.nan)}
-        cols["z"] = np.full(len(pos), np.nan)
-        cols["sigma"] = np.full(len(pos), np.nan)
+        cols = {
+            "s20": np.full(len(pos), np.nan),
+            "beta": np.full(len(pos), np.nan),
+            "beta_tbsp": np.full(len(pos), np.nan),
+            "z": np.full(len(pos), np.nan),
+            "sigma": np.full(len(pos), np.nan),
+        }
         last_state: dict[str, Any] = {}
         if stt is not None and stt.height:
             row_of = {d: i for i, d in enumerate(dates)}
-            for d, s1, s20, b, z in zip(
+            tbsp_list = (
+                stt["beta_tbsp"].to_list() if "beta_tbsp" in stt.columns else [None] * stt.height
+            )
+            for d, s1, s20, b, bt, z in zip(
                 stt["trade_date"].to_list(),
                 stt["sigma"].to_list(),
                 stt["sigma_20"].to_list(),
                 stt["beta_wig"].to_list(),
+                tbsp_list,
                 stt["surprise"].to_list(),
                 strict=True,
             ):
@@ -624,6 +786,7 @@ def build(
                     cols["sigma"][i] = np.nan if s1 is None else s1
                     cols["s20"][i] = np.nan if s20 is None else s20
                     cols["beta"][i] = np.nan if b is None else b
+                    cols["beta_tbsp"][i] = np.nan if bt is None else bt
                     cols["z"][i] = np.nan if z is None else z
             last_state = stt.sort("trade_date").row(-1, named=True)
 
@@ -679,12 +842,15 @@ def build(
             meta["hue"] = page_text.monogram(ticker)[1]
         tool.stocks.append(meta)
 
+        idx_key = _sector_index_key(sector_code_by_isin.get(isin), sector_index_map)
+        cal_rows = _map_calendar_markers(calendar_markers.get(isin, []), dates)
         payload = {
             "format": FORMAT,
             "isin": isin,
             "ticker": ticker,
             "name": name,
             "market": market,
+            "sector_index": f"WIG-{idx_key}" if idx_key else None,
             "as_of": day.isoformat(),
             "listed": listed,
             "pos": _runs(pos),
@@ -696,17 +862,20 @@ def build(
             "tv": [_thousands(x) for x in g["value_pln"].to_list()],
             "s20": [_r(x, 2) for x in cols["s20"].tolist()],
             "beta": [_r(x, 2) for x in cols["beta"].tolist()],
+            "beta_tbsp": [_r(x, 2) for x in cols["beta_tbsp"].tolist()],
             "z": [_r(x, 2) for x in cols["z"].tolist()],
             "kinds": kinds,
             "ev": [
                 [e[0], kinds.index(e[1]), e[2] if k >= len(ev_rows) - TITLED_EVENTS else "", e[3]]
                 for k, e in enumerate(ev_rows)
             ],
+            "cal": cal_rows,
             "last": {
                 "tier": tier,
                 "cost": _r(last_state.get("cost")),
                 "median_turnover": _r(last_state.get("median_turnover")),
                 "signal_effect": _r(last_state.get("signal_effect")),
+                "beta_tbsp": _r(last_state.get("beta_tbsp"), 3),
                 "forecast": None
                 if fc is None
                 else {k: _r(fc.get(k)) for k in ("expected", "band_lo", "band_hi")}
@@ -733,6 +902,8 @@ def build(
         day_ret = ret[-1] if p == last_pos and math.isfinite(ret[-1]) else None
         in_state, _ = setups.states(h * f, lo * f, adj, tv, sseg)
         presets = [k for k, v in setups.PRESET_SETUP.items() if v in in_state and in_state[v][-1]]
+        if isin in upcoming_ex_isins and "div_soon" not in presets:
+            presets.append("div_soon")
         if market == "GPW":
             val_in[isin] = float(c[-1])
             val_factors[isin] = (dates, f, quar, seg_at_pos)
@@ -754,6 +925,7 @@ def build(
                 "atr": _r(ind["atr"][-1] / adj[-1]),
                 "s20": _r(cols["s20"][-1], 3),
                 "beta": _r(cols["beta"][-1], 3),
+                "beta_tbsp": _r(cols["beta_tbsp"][-1], 3),
                 "z": _r(cols["z"][-1], 3) if p == last_pos else None,
                 "turnover": _r(last_state.get("median_turnover")),
                 "cost": _r(last_state.get("cost")),
@@ -775,17 +947,25 @@ def build(
             }
         )
 
-    _add_valuation(tool, val_in, src["facts"], indicators, day, val_factors)
-    tool.market = _market_summary(tool, cal, idx_close, regime, seg)
-    tool.market["sectors"] = sectors.rotation(
-        sectors.sector_closes(src["sectors"], idx, n_cal), wig, seg
+    _add_valuation(
+        tool,
+        val_in,
+        src["facts"],
+        indicators,
+        day,
+        val_factors,
+        sector_index_map=sector_index_map,
     )
+    tool.market = _market_summary(tool, cal, idx_close, regime, seg)
+    sec_closes = sectors.sector_closes(src["sectors"], idx, n_cal)
+    tool.market["sectors"] = sectors.rotation(sec_closes, wig, seg)
     series = {
         "format": FORMAT,
         "as_of": day.isoformat(),
         "cal": [d.isoformat() for d in cal],
         "seg": _change_points(seg.astype(np.float64)),
         "index": {k: [_r(x, 7) for x in v.tolist()] for k, v in idx_close.items()},
+        "sectors": {f"WIG-{k}": [_r(x, 7) for x in v.tolist()] for k, v in sec_closes.items()},
         "regime": [_r(x, 3) for x in regime.tolist()],
         "breadth": {k: v.tolist() for k, v in breadth.counts.items()},
     }
