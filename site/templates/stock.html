@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ s.ticker }} · {{ s.name|company }} · Undercurrent{% endblock %}
+{% block meta_desc %}{{ stock_meta_desc(s, row|default(none), val|default(none)) }}{% endblock %}
 {% macro chart_controls() %}
 <div class="chart-controls" role="group" aria-label="{{ _('Chart settings') }}">
   <div class="seg-btns" role="group" aria-label="{{ _('Range') }}">
@@ -17,6 +18,7 @@
     <label class="check"><input type="checkbox" data-overlay="bb"> {{ term('bollinger', 'Bollinger 20, 2') }}</label>
     <label class="check"><input type="checkbox" data-overlay="band"> {{ term('band', _('σ band')) }}</label>
     <label class="check"><input type="checkbox" data-adjusted checked> {{ _('Adjusted for dividends and splits') }}</label>
+    <label class="check compare-ctl">{{ _('Compare') }} <select data-compare><option value="none">{{ _('None') }}</option><option value="WIG">WIG</option><option value="sector">{{ _('Sector') }}</option></select></label>
   </fieldset>
   <fieldset class="checks">
     <legend>{{ _('Panes') }}</legend>
@@ -26,6 +28,15 @@
     <label class="check"><input type="checkbox" data-pane="adx"> {{ term('adx', 'ADX 14') }}</label>
     <label class="check"><input type="checkbox" data-pane="z"> {{ term('surprise', _('Surprise (σ)')) }}</label>
     <label class="check"><input type="checkbox" data-pane="beta"> {{ term('beta', _('Beta to WIG')) }}</label>
+    <label class="check"><input type="checkbox" data-pane="beta_tbsp"> {{ term('beta_tbsp', _('Beta to TBSP')) }}</label>
+  </fieldset>
+  <fieldset class="checks marker-checks">
+    <legend>{{ _('Markers') }}</legend>
+    <label class="check"><input type="checkbox" data-marker="insider_buy" checked> <span class="dot dot-insider"></span>{{ _('Insider buy') }}</label>
+    <label class="check"><input type="checkbox" data-marker="insider_sell" checked> <span class="dot dot-sell"></span>{{ _('Insider sell') }}</label>
+    <label class="check"><input type="checkbox" data-marker="holder" checked> <span class="dot dot-holder"></span>{{ _('Holdings') }}</label>
+    <label class="check"><input type="checkbox" data-marker="inside" checked> <span class="dot dot-inside"></span>{{ _('Inside info') }}</label>
+    <label class="check"><input type="checkbox" data-marker="cal" checked> <span class="dot dot-ex"></span>{{ _('Calendar') }}</label>
   </fieldset>
   </details>
 </div>
@@ -68,7 +79,7 @@
   {{ chart_controls() }}
   <div class="chart-legend small" aria-live="off"></div>
   <div class="lw-host chart-host" aria-label="{{ _('Price chart of {t}', t=s.ticker) }}"></div>
-  <p class="muted small chart-key"><span class="dot dot-insider"></span>{{ _('insider') }} <span class="dot dot-sell"></span>{{ _('insider selling') }} <span class="dot dot-holder"></span>{{ _('holdings') }} <span class="dot dot-inside"></span>{{ _('inside info') }} · {{ _('Click a dot to open its report.') }}</p>
+  <p class="muted small chart-key"><span class="dot dot-insider"></span>{{ _('insider') }} <span class="dot dot-sell"></span>{{ _('insider selling') }} <span class="dot dot-holder"></span>{{ _('holdings') }} <span class="dot dot-inside"></span>{{ _('inside info') }} <span class="dot dot-ex"></span>{{ _('Ex-dividend') }} <span class="dot dot-results"></span>{{ _('Results') }} · {{ _('Click a dot to open its report.') }}</p>
 </section>
 
 <div class="split halves">
@@ -90,6 +101,7 @@
     <dl class="kv kv-tight">
       <dt>{{ term('sigma20', _('Expected volatility, next 20 sessions')) }}</dt><dd class="mono">{{ r.s20|share }}</dd>
       <dt>{{ term('beta', _('Beta to WIG')) }}</dt><dd class="mono">{{ r.beta|decimal(2) }}</dd>
+      {% if r.beta_tbsp is defined and r.beta_tbsp is not none %}<dt>{{ term('beta_tbsp', _('Beta to TBSP')) }}</dt><dd class="mono">{{ r.beta_tbsp|decimal(2) }}</dd>{% endif %}
       <dt>{{ term('surprise', _('Surprise today')) }}</dt><dd class="mono">{% if r.z is not none %}{{ r.z|decimal(1) }}σ{% else %}—{% endif %}</dd>
       <dt>{{ term('turnover', _('Median daily turnover')) }}</dt><dd class="mono">{{ r.turnover|short_pln }} PLN</dd>
       <dt>{{ term('cost', _('Round trip costs about')) }}</dt><dd class="mono">{{ r.cost|share }}</dd>
@@ -146,6 +158,121 @@
     </div>
   </div>
   <p class="muted small">{% if val.fiscal_year_end %}{{ _('Annual report: fiscal year ending {d}.', d=val.fiscal_year_end) }}{% else %}{{ _('No fresh annual report: cash flow, EBIT and quality are missing.') }}{% endif %} <a href="../how.html#valuation">{{ _('How it’s measured') }}</a></p>
+</section>
+{% endif %}
+
+{% if fin and (fin.annual or fin.quarterly) %}
+<section class="panel fin-panel">
+  <div class="card-head">
+    <h2>{{ _('Financial history') }}</h2>
+    {% if fin.currency %}<span class="muted small mono">{{ fin.currency }}</span>{% endif %}
+  </div>
+  {% if fin.sparks and (fin.sparks.revenue or fin.sparks.operating_profit or fin.sparks.net_profit) %}
+  <div class="fin-sparks">
+    {% if fin.sparks.revenue %}<div class="fin-spark"><span>{{ _('Revenue') }}</span>{{ fin.sparks.revenue|safe }}</div>{% endif %}
+    {% if fin.sparks.operating_profit %}<div class="fin-spark"><span>EBIT</span>{{ fin.sparks.operating_profit|safe }}</div>{% endif %}
+    {% if fin.sparks.net_profit %}<div class="fin-spark"><span>{{ _('Net profit') }}</span>{{ fin.sparks.net_profit|safe }}</div>{% endif %}
+  </div>
+  {% endif %}
+  {% if fin.annual %}
+  <h3>{{ _('Annual') }}</h3>
+  <div class="scroll"><table class="fin-table">
+    <thead>
+      <tr>
+        <th>{{ _('Year') }}</th>
+        <th class="r">{{ _('Revenue') }}</th>
+        <th class="r">EBIT</th>
+        <th class="r">{{ _('Net profit') }}</th>
+        <th class="r">CFO</th>
+        <th class="r">FCF</th>
+        <th class="r">{{ _('Equity') }}</th>
+        <th class="r">EPS</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for y in fin.annual %}
+      <tr>
+        <td class="mono">{{ y.year }}</td>
+        <td class="r mono">{{ y.revenue|short_pln }}{% if y.rev_yoy is not none %} <small class="{{ y.rev_yoy|tone }}">{{ y.rev_yoy|pct }}</small>{% endif %}</td>
+        <td class="r mono">{{ y.operating_profit|short_pln }}</td>
+        <td class="r mono">{{ y.net_profit|short_pln }}{% if y.net_yoy is not none %} <small class="{{ y.net_yoy|tone }}">{{ y.net_yoy|pct }}</small>{% endif %}</td>
+        <td class="r mono">{{ y.operating_cash_flow|short_pln }}</td>
+        <td class="r mono">{{ y.fcf|short_pln }}</td>
+        <td class="r mono">{{ y.equity|short_pln }}</td>
+        <td class="r mono">{{ y.eps|decimal(2) }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  {% endif %}
+  {% if fin.quarterly %}
+  <details class="fin-tabs"{% if not fin.annual %} open{% endif %}>
+    <summary>{{ _('Quarterly') }}</summary>
+    <div class="scroll"><table class="fin-table">
+      <thead>
+        <tr>
+          <th>{{ _('Period') }}</th>
+          <th class="r">{{ _('Revenue') }}</th>
+          <th class="r">EBIT</th>
+          <th class="r">{{ _('Net profit') }}</th>
+          <th class="r">CFO</th>
+          <th class="r">{{ _('Equity') }}</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for q in fin.quarterly %}
+        <tr>
+          <td class="mono">{{ q.label }}</td>
+          <td class="r mono">{{ q.revenue|short_pln }}</td>
+          <td class="r mono">{{ q.operating_profit|short_pln }}</td>
+          <td class="r mono">{{ q.net_profit|short_pln }}</td>
+          <td class="r mono">{{ q.operating_cash_flow|short_pln }}</td>
+          <td class="r mono">{{ q.equity|short_pln }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </details>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if peers %}
+<section class="panel peers-panel">
+  <div class="card-head">
+    <h2>{{ _('Sector peers') }}</h2>
+    {% if val and val.sector %}<a class="small" href="../screener.html#sector={{ val.sector|urlencode }}">{{ val.sector }} →</a>{% elif val and val.sector_code %}<a class="small" href="../screener.html#sector={{ val.sector_code }}">{{ _('Screener') }} →</a>{% endif %}
+  </div>
+  <div class="scroll"><table class="peers-table">
+    <thead>
+      <tr>
+        <th>{{ _('Stock') }}</th>
+        <th class="r">{{ _('Close') }}</th>
+        <th class="r">{{ term('excess', _('vs WIG, 20 s.')) }}</th>
+        <th class="r">{{ term('mcap') }}</th>
+        <th class="r">{{ term('pe') }}</th>
+        <th class="r">{{ term('pbv') }}</th>
+        <th class="r">{{ term('dy', _('Div. yield')) }}</th>
+        <th class="r">{{ term('value_rank', _('Value rank')) }}</th>
+        <th class="r">{{ term('fscore') }}</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for p in peers %}
+      <tr>
+        <td><a href="{{ p.slug }}.html" class="sym-link">{{ icon(p.isin, p.ticker, assets) }}<span class="tick-sym">{{ p.ticker }}</span></a></td>
+        <td class="r mono">{{ p.close|decimal(2) }}</td>
+        <td class="r mono {{ p.x20|tone }}">{{ p.x20|pct }}</td>
+        <td class="r mono">{{ p.mcap|short_pln }}</td>
+        <td class="r mono">{{ p.pe|decimal(1) }}</td>
+        <td class="r mono">{{ p.pbv|decimal(2) }}</td>
+        <td class="r mono">{{ p.dy|share }}</td>
+        <td class="r mono">{% if p.value is not none %}{{ (p.value * 100)|round|int }}{% else %}—{% endif %}</td>
+        <td class="r mono">{% if p.fscore is not none %}{{ p.fscore }}/9{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
 </section>
 {% endif %}
 
@@ -217,6 +344,76 @@
 </div>
 {% endif %}
 
+{% if div_hist %}
+<section class="panel div-hist-panel">
+  <div class="card-head"><h2>{{ _('Dividend history') }}</h2><a class="small" href="../calendar.html">{{ _('Calendar') }} →</a></div>
+  <div class="scroll"><table class="div-hist-table">
+    <thead>
+      <tr>
+        <th>{{ _('Year') }}</th>
+        <th class="r">{{ _('Per share') }}</th>
+        <th>{{ _('Ex-date') }}</th>
+        <th>{{ _('Paid') }}</th>
+        <th class="r">{{ _('Yield') }}</th>
+        <th>{{ _('Stage') }}</th>
+        <th class="r">{{ _('Verified') }}</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for d in div_hist %}
+      <tr>
+        <td class="mono">{{ d.year }}</td>
+        <td class="r mono">{% if d.dps is not none %}{{ d.dps|decimal(2) }} {{ d.currency or 'PLN' }}{% else %}—{% endif %}</td>
+        <td class="mono">{{ d.ex_date or '—' }}</td>
+        <td class="mono">{{ d.pay_date or '—' }}</td>
+        <td class="r mono">{{ d['yield']|share }}</td>
+        <td class="small muted">{{ _({'resolved': 'approved', 'proposed': 'proposed', 'interim': 'interim'}.get(d.stage, d.stage or '')) }}</td>
+        <td class="r mono">{% if d.agrees == true %}<span class="up" title="{{ _('Checked against the exchange') }}">✓</span>{% elif d.agrees == false %}<span class="down">✗</span>{% else %}<span class="muted">—</span>{% endif %}{% if d.drop_ratio is not none %} <small class="muted">{{ d.drop_ratio|share }}</small>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
+
+{% if insiders and insiders.rows %}
+<section class="panel insider-panel">
+  <h2>{{ _('Insider activity, last 12 months') }}</h2>
+  <div class="kpis insider-summary">
+    <div class="kpi"><span>{{ _('Buys') }}</span><b class="mono up">{{ insiders.buys }}</b><small>{{ insiders.distinct_buyers }} {{ _('distinct buyers') }} · {{ insiders.buy_pln|short_pln }} PLN</small></div>
+    <div class="kpi"><span>{{ _('Sells') }}</span><b class="mono down">{{ insiders.sells }}</b><small>{{ insiders.distinct_sellers }} {{ _('distinct sellers') }} · {{ insiders.sell_pln|short_pln }} PLN</small></div>
+    <div class="kpi"><span>{{ _('Net (PLN)') }}</span><b class="mono {{ insiders.net_pln|tone }}">{{ insiders.net_pln|short_pln }} PLN</b><small>{{ _('bought minus sold') }}</small></div>
+  </div>
+  <div class="scroll"><table class="insider-table">
+    <thead>
+      <tr>
+        <th>{{ _('Date') }}</th>
+        <th>{{ _('Person') }}</th>
+        <th>{{ _('Side') }}</th>
+        <th class="r">{{ _('Volume') }}</th>
+        <th class="r">{{ _('Price') }}</th>
+        <th class="r">{{ _('Value') }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for x in insiders.rows %}
+      {% set x_ccy = (x.currency or 'PLN')|upper %}
+      <tr>
+        <td class="mono">{{ x.date }}</td>
+        <td>{{ x.person or '—' }}{% if x.role %} <small class="muted">({{ x.role|role }})</small>{% endif %}</td>
+        <td class="{{ 'up' if x.side == 'buy' else ('down' if x.side == 'sell' else '') }}">{{ x.side|side }}</td>
+        <td class="r mono">{{ x.volume|num }}</td>
+        <td class="r mono">{{ x.price|num }}{{ ' ' ~ x_ccy if x.price else '' }}</td>
+        <td class="r mono">{{ x.value|short_pln }}{{ ' ' ~ x_ccy if x.value else '' }}</td>
+        <td class="small">{% if x.slug %}<a href="../event/{{ x.slug }}.html">{{ _('event') }}</a>{% elif x.source_url %}<a class="ext" href="{{ x.source_url }}" rel="noopener" lang="pl">{{ _('report') }} ↗</a>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
+
 <section class="panel">
   <h2>{{ _('Reports of this company') }}</h2>
   <ul class="feed wide compact" id="stock-events"><li class="muted">{{ _('Loading…') }}</li></ul>
@@ -233,7 +430,7 @@ UCChart.stock(document.getElementById('stock-chart'), {
   stockUrl: '{{ assets }}data/stocks/{{ s.isin }}.json?v={{ ctx.day }}',
   eventBase: '../event/',
   eventsEl: document.getElementById('stock-events'),
-  labels: {{ {'surprise': _('Surprise'), 'beta': _('Beta to WIG'), 'turnover': _('Turnover'), 'noEvents': _('No signal reports in the lake yet.'), 'loadError': _('Chart data could not be loaded.'), 'kinds': kinds}|tojson }}
+  labels: {{ {'surprise': _('Surprise'), 'beta': _('Beta to WIG'), 'betaTbsp': _('Beta to TBSP'), 'compareWig': _('vs WIG'), 'compareSector': _('vs Sector'), 'exDiv': _('Ex-dividend'), 'results': _('Results'), 'turnover': _('Turnover'), 'noEvents': _('No signal reports in the lake yet.'), 'loadError': _('Chart data could not be loaded.'), 'kinds': kinds}|tojson }}
 });
 </script>
 {% endblock %}

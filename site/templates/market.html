@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Market · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_market') }}{% endblock %}
 {% block main %}
 {% set t = ctx.tool %}
 {% set m = t.market if t else {} %}
@@ -106,7 +107,7 @@
       <h3>{{ _('Phase changes this week') }}</h3>
       <ul class="phase-changes">
       {% for r in m.sectors if r.week_ago and r.quadrant and r.week_ago != r.quadrant %}
-        <li><b>{{ sector_label(r.key) }}</b> <span class="phase phase-{{ r.week_ago }}">{{ term('phase_' ~ r.week_ago, _(r.week_ago|capitalize)) }}</span> <span class="arrow" aria-hidden="true">→</span> <span class="phase phase-{{ r.quadrant }}">{{ term('phase_' ~ r.quadrant, _(r.quadrant|capitalize)) }}</span> <span class="mono small {{ r.x5|tone }}">{{ r.x5|pct }} <span class="muted">{{ _('5 s.') }}</span></span></li>
+        <li><a href="screener.html#sector={{ r.key|urlencode }}&tier=tradable"><b>{{ sector_label(r.key) }}</b></a> <span class="phase phase-{{ r.week_ago }}">{{ term('phase_' ~ r.week_ago, _(r.week_ago|capitalize)) }}</span> <span class="arrow" aria-hidden="true">→</span> <span class="phase phase-{{ r.quadrant }}">{{ term('phase_' ~ r.quadrant, _(r.quadrant|capitalize)) }}</span> <span class="mono small {{ r.x5|tone }}">{{ r.x5|pct }} <span class="muted">{{ _('5 s.') }}</span></span></li>
       {% else %}
         <li class="muted">{{ _('No sector changed phase this week.') }}</li>
       {% endfor %}
@@ -120,7 +121,7 @@
       <tbody>
       {% for r in m.sectors %}
       <tr>
-        <td>{{ sector_label(r.key) }}</td>
+        <td><a href="screener.html#sector={{ r.key|urlencode }}&tier=tradable">{{ sector_label(r.key) }}</a></td>
         <td class="r mono {{ r.r1|tone }}">{{ r.r1|pct }}</td>
         <td class="r mono {{ r.x5|tone }}">{{ r.x5|pct }}</td>
         <td class="r mono {{ r.x20|tone }}">{{ r.x20|pct }}</td>
@@ -139,7 +140,7 @@
 <section class="panel presets">
   <div class="card-head"><h2>{{ _('Screener') }}</h2><a href="screener.html">{{ _('All {n} listed stocks', n=m.listed or 0) }} →</a></div>
   <ul class="preset-links">
-    {% for key, label in [('new_hi', 'New 52-week high'), ('rsi_low', 'RSI below 30'), ('pullback', 'Pullback in an uptrend'), ('squeeze', 'Volatility squeeze'), ('breakout', 'Breakout on heavy turnover'), ('oversold', 'Oversold near the 52-week low'), ('trend', 'Healthy trend (ADX above 25)'), ('cheap', 'Cheap against its sector'), ('quality', 'Strong annual report (F-score 7+)'), ('above200', 'Above both averages'), ('surprise', 'Surprise beyond 3σ today'), ('insider', 'Insider buying, last 20 sessions'), ('forecast', 'Model forecast, liquid WIG')] %}
+    {% for key, label in [('new_hi', 'New 52-week high'), ('rsi_low', 'RSI below 30'), ('pullback', 'Pullback in an uptrend'), ('squeeze', 'Volatility squeeze'), ('breakout', 'Breakout on heavy turnover'), ('oversold', 'Oversold near the 52-week low'), ('trend', 'Healthy trend (ADX above 25)'), ('cheap', 'Cheap against its sector'), ('quality', 'Strong annual report (F-score 7+)'), ('div_soon', 'Ex-dividend ahead'), ('above200', 'Above both averages'), ('surprise', 'Surprise beyond 3σ today'), ('insider', 'Insider buying, last 20 sessions'), ('forecast', 'Model forecast, liquid WIG')] %}
     <li><a class="btn btn-ghost" href="screener.html#preset={{ key }}">{{ _(label) }}</a></li>
     {% endfor %}
   </ul>

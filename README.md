@@ -64,35 +64,42 @@ flowchart LR
    report, quarterly reports included, moves the price on its own day against days without
    news; the digest lists the day's reports that came with a big move.
 5. **Analysis pages** (`ta.py`, `stock_export.py`, `setups.py`, `risk.py`, `sectors.py`,
-   `valuation.py`, `indicators.py`, `site/static/js/`): the market page with sector rotation,
-   the screener and one chart page per stock with its risk (Student-t VaR and expected
-   shortfall from the GARCH σ, backtested out of sample) and valuation (yields against GPW
-   sector peers from the exchange's daily indicators and the last ESEF report, a reverse
-   DCF, Piotroski's F-score, Altman's Z), from JSON written each night; charts with
-   TradingView's Lightweight Charts (vendored). Indicators are computed in Python and, for
-   changed parameters, by the same formulas in the browser. Each screener preset is tested
-   as a chart setup with the event study.
+   `valuation.py`, `financials.py`, `insider_history.py`, `indicators.py`,
+   `site/static/js/`): the market page with sector rotation, the screener, and one chart page
+   per stock from JSON written each night. Each stock page brings together risk (Student-t VaR,
+   expected shortfall from the GARCH σ backtested out of sample, and bond sensitivity
+   `beta_tbsp`), valuation (yields against GPW sector peers from the exchange's daily
+   indicators and the last ESEF report, a reverse DCF, Piotroski's F-score, Altman's Z),
+   multi-year annual and quarterly financial history with YoY growth and sparklines
+   (`financials.py`), direct sector peer comparisons, and a 12-month insider activity summary
+   (`insider_history.py`, excluding foreign-currency filings from PLN totals). The screener
+   adds sector filtering, collapsible numeric range filters, pagination, and full filtered CSV
+   export; each preset is tested as a chart setup with the event study. Charts use TradingView's
+   Lightweight Charts (vendored) with benchmark comparison (WIG or sector index), dividend and
+   results calendar markers, saved preferences, and a dark/light theme that respects the OS
+   preference. Indicators are computed in Python and, for changed parameters, by the same
+   formulas in the browser.
    **Calendar and shareholders** (`corp_calendar.py`, `ownership.py`): dividends (amount,
    record, ex- and payment dates), general meetings and announced report dates read from the
-   reports, every past dividend checked against the exchange's own ex-date adjustment; and
-   the holders of 5 % or more, from threshold notices and general-meeting lists, with who
+   reports, with a payout track record checked against the exchange's own ex-date adjustments;
+   and the holders of 5 % or more, from threshold notices and general-meeting lists, with who
    bought and who sold. Each stock page shows its own.
-6. **Publish** (`publish.py`, `pages.py`, `i18n.py`): Jinja2 site in Polish and English with
-   inline SVG charts, plain-language summaries, the report's own text, the stock's price and
-   liquidity, a glossary, and a Telegram digest via the Bot API. Event pages link to the
-   company on XTB only when XTB's page shows the same ISIN (`xtb.py`). Each stock's icon is
-   XTB's logo for its exchange code or the company website's own icon, kept on the data
+6. **Publish** (`publish.py`, `pages.py`, `feeds.py`, `i18n.py`): bilingual Polish and English
+   Jinja2 static site with zero third-party requests (no external fonts or trackers), inline SVG
+   charts, plain-language summaries, the report's own text, the stock's price and liquidity,
+   a glossary, `sitemap.xml`, `robots.txt`, custom `404.html`, Atom feeds (`feed.xml`), an
+   iCalendar subscription (`calendar.ics`), and a Telegram digest via the Bot API. Event pages
+   link to the company on XTB only when XTB's page shows the same ISIN (`xtb.py`). Each stock's
+   icon is XTB's logo for its exchange code or the company website's own icon, kept on the data
    branch and served from the site (`logos.py`).
 7. **Commit**: new partitions to the `data` branch, digest archive to `main`.
 
 ## Results
 
-Statistics need history: the walk-forward test needs past years to choose a rule from. The
-2015 → today backfill is still filling the lake, so most signal types have little to go on
-yet. On the history loaded so far (2015–2016) no signal type moves prices in a way that is
-statistically distinguishable from noise once repeated filings and calendar clustering are
-accounted for, and none survives trading costs out of sample. This section will be updated
-when the backfill completes.
+Statistics and verdicts are rebuilt nightly from the full accumulated lake (starting from
+2015 onward). Because sample sizes, walk-forward windows, and multiple-testing adjustments
+change as new trading days and backfill months arrive, live results and per-signal verdicts
+are published on the **Signals** page rather than frozen in this README.
 
 Limitations that shape the results:
 
@@ -105,14 +112,16 @@ Limitations that shape the results:
 
 ## Run it
 
-Everything runs in GitHub Actions: `daily.yml` (weekdays, soon after the 18:30 Warsaw cut-off), `backfill.yml`
-(`start`/`end`, one month per job, sequential; `gaps: true` re-runs only the sessions the lake
-lacks), `compact.yml` (monthly), `watchdog.yml`
-(freshness alert), `ci.yml` (lint, types, tests, dbt data tests against the real lake),
-`probe.yml` (source reachability), `logos.yml` (weekly stock icons), `annual-reports.yml` (weekly: periodic reports' selected
-financial data from gpw.pl's own report pages, then ESEF lines from Bankier's copies as a
-supplement), `esef.yml` (ESEF
-reports, manual).
+Everything runs in GitHub Actions: `daily.yml` (weekdays, scheduled retries gated to run
+once after the 18:30 Warsaw cut-off), `backfill.yml` (`start`/`end`, one month per job,
+sequential; `gaps: true` re-runs only the sessions the lake lacks), `compact.yml` (monthly:
+merges daily bronze partitions older than two months), `watchdog.yml` (weekday freshness
+alert via Telegram), `ci.yml` (lint, format, `mypy --strict`, `pytest`, and dbt data tests
+against the real lake), `probe.yml` (manual source reachability check and live news-portal
+parser tests), `logos.yml` (weekly, Sunday: stock icons), `annual-reports.yml` (weekly,
+Saturday: periodic reports' selected financial data from gpw.pl's own report pages, then
+ESEF lines from Bankier as a supplement, reconciled against ESEF filings), and `esef.yml`
+(ESEF annual reports, manual).
 
 Locally (optional):
 

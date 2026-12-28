@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Stock of the week · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_pick') }}{% endblock %}
 {% block main %}
 {% set k = ctx.pick %}
 {% if not k %}
@@ -38,7 +39,7 @@
         <span class="mono-badge" style="--h: {{ p.hue }}">{{ p.initials }}</span>
       </span>
       <div>
-        <h1 class="spot-ticker">{{ p.ticker }}</h1>
+        <h1 class="spot-ticker">{% if p.slug %}<a href="stock/{{ p.slug }}.html" class="sym-link">{{ p.ticker }}</a>{% else %}{{ p.ticker }}{% endif %}</h1>
         <p class="spot-name">{{ p.name|company }}</p>
       </div>
     </div>
@@ -116,7 +117,7 @@
     {% for t in k.top %}
     <li class="{{ 'is-pick' if t.isin == p.isin else '' }}">
       <span class="board-rank mono">{{ t.rank }}</span>
-      <span class="board-name">{{ icon(t.isin, t.ticker, assets) }}<b class="mono">{{ t.ticker }}</b><small class="muted">{{ t.name|company }}</small></span>
+      <span class="board-name">{% if t.slug %}<a href="stock/{{ t.slug }}.html" class="sym-link">{{ icon(t.isin, t.ticker, assets) }}<b class="mono">{{ t.ticker }}</b><small class="muted">{{ t.name|company }}</small></a>{% else %}{{ icon(t.isin, t.ticker, assets) }}<b class="mono">{{ t.ticker }}</b><small class="muted">{{ t.name|company }}</small>{% endif %}</span>
       <span class="board-spark" title="{{ _('last 60 sessions') }}">{{ t.spark|safe }}</span>
       <span class="board-exp"><span class="exp-track" aria-hidden="true"><span class="exp-bar {{ t.expected|tone }}" style="--w: {{ t.bar }}"></span></span><b class="mono {{ t.expected|tone }}">{{ t.expected|pct }}</b></span>
     </li>
@@ -132,7 +133,7 @@
     {% for b in k.basket.rows %}
     <li class="{{ 'is-pick' if b.isin == p.isin else '' }}">
       <span class="board-rank mono">{{ loop.index }}</span>
-      <span class="board-name">{{ icon(b.isin, b.ticker, assets) }}<b class="mono">{{ b.ticker }}</b><small class="muted">{{ b.name|company }}</small></span>
+      <span class="board-name">{% if b.slug %}<a href="stock/{{ b.slug }}.html" class="sym-link">{{ icon(b.isin, b.ticker, assets) }}<b class="mono">{{ b.ticker }}</b><small class="muted">{{ b.name|company }}</small></a>{% else %}{{ icon(b.isin, b.ticker, assets) }}<b class="mono">{{ b.ticker }}</b><small class="muted">{{ b.name|company }}</small>{% endif %}</span>
       <span class="board-spark mono {{ b.expected|tone }}" title="{{ _('Expected vs WIG, 20 sessions') }}">{{ b.expected|pct }}</span>
       <span class="board-exp"><span class="exp-track" aria-hidden="true"><span class="exp-bar pos" style="--w: {{ b.bar }}"></span></span><b class="mono">{{ b.weight|share }}</b></span>
     </li>

@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ e.ticker }} · {{ e.label_key|label }} · Undercurrent{% endblock %}
+{% block meta_desc %}{{ event_meta_desc(e) }}{% endblock %}
 {% block main %}
 {% set s = e.stat %}
 {% set c = e.company %}
@@ -18,15 +19,16 @@
   <section class="panel">
     <h2>{{ _('What the report says') }}</h2>
     {% if insider %}
+    {% set ccy = (e.insider_currency or 'PLN')|upper %}
     <dl class="kv">
       <dt>{{ _('Person') }}</dt><dd>{{ e.insider_person or '—' }}</dd>
       <dt>{{ _('Role') }}</dt><dd>{{ e.insider_role|role }}</dd>
       <dt>{{ _('Transaction') }}</dt><dd>{{ e.insider_side|side }}{{ ', ' + (e.insider_venue|venue) if e.insider_venue else '' }}</dd>
       <dt>{{ _('Volume') }}</dt><dd class="mono">{{ e.insider_volume|num }}</dd>
-      <dt>{{ _('Avg price') }}</dt><dd class="mono">{{ e.insider_avg_price|num }}{{ ' PLN' if e.insider_avg_price else '' }}</dd>
-      <dt>{{ _('Value') }}</dt><dd class="mono">{{ e.insider_value|num }}{{ ' PLN' if e.insider_value else '' }}</dd>
+      <dt>{{ _('Avg price') }}</dt><dd class="mono">{{ e.insider_avg_price|num }}{{ ' ' ~ ccy if e.insider_avg_price else '' }}</dd>
+      <dt>{{ _('Value') }}</dt><dd class="mono">{{ e.insider_value|num }}{{ ' ' ~ ccy if e.insider_value else '' }}</dd>
       <dt>{{ _('Trade date') }}</dt><dd class="mono">{{ e.insider_trade_date or '—' }}</dd>
-      {% if e.insider_value and c.median_turnover %}<dt>{{ _('Size vs a usual day') }}</dt><dd class="mono">{{ ((e.insider_value / c.median_turnover)|round(1))|decimal(1) }}× <small class="muted">{{ _('of median daily turnover') }}</small></dd>{% endif %}
+      {% if ccy == 'PLN' and e.insider_value and c.median_turnover %}<dt>{{ _('Size vs a usual day') }}</dt><dd class="mono">{{ ((e.insider_value / c.median_turnover)|round(1))|decimal(1) }}× <small class="muted">{{ _('of median daily turnover') }}</small></dd>{% endif %}
     </dl>
     {% if e.insider_source and e.insider_source.startswith('form:') %}
     {% set portal = {'parkiet': 'parkiet.com', 'bankier': 'bankier.pl', 'biznesradar': 'biznesradar.pl'}.get(e.insider_source[5:], e.insider_source[5:]) %}
@@ -111,7 +113,8 @@
     <thead><tr><th>{{ _('Date') }}</th><th>{{ _('Company') }}</th>{% if insider %}<th>{{ _('Role') }}</th><th class="r">{{ _('Value') }}</th>{% endif %}<th class="r">{{ _('vs WIG over {h} sessions', h=e.horizon) }}</th></tr></thead>
     <tbody>
     {% for p in e.past %}
-    <tr><td class="mono">{{ p.event_date }}</td><td class="mono">{{ p.ticker or p.short_name or '—' }}</td>{% if insider %}<td>{{ p.insider_role|role }}</td><td class="r mono">{{ p.insider_value|short_pln }}</td>{% endif %}{% set cv = p['car_%d' % e.horizon] %}<td class="r mono {{ cv|tone }}">{{ cv|pct }}</td></tr>
+    {% set p_ccy = (p.insider_currency or 'PLN')|upper %}
+    <tr><td class="mono">{{ p.event_date }}</td><td class="mono">{{ p.ticker or p.short_name or '—' }}</td>{% if insider %}<td>{{ p.insider_role|role }}</td><td class="r mono">{{ p.insider_value|short_pln }}{{ ' ' ~ p_ccy if p.insider_value and p_ccy != 'PLN' else '' }}</td>{% endif %}{% set cv = p['car_%d' % e.horizon] %}<td class="r mono {{ cv|tone }}">{{ cv|pct }}</td></tr>
     {% else %}<tr><td colspan="{{ 5 if insider else 3 }}" class="muted">{{ _('No past events of this type yet.') }}</td></tr>{% endfor %}
     </tbody>
   </table></div>
@@ -129,7 +132,7 @@ UCChart.stock(document.getElementById('event-chart'), {
   eventBase: '',
   focus: '{{ e.day0 or e.pub_date }}',
   height: 380,
-  labels: {{ {'surprise': _('Surprise'), 'beta': _('Beta to WIG'), 'turnover': _('Turnover'), 'loadError': _('Chart data could not be loaded.'), 'kinds': kinds}|tojson }}
+  labels: {{ {'surprise': _('Surprise'), 'beta': _('Beta to WIG'), 'betaTbsp': _('Beta to TBSP'), 'exDiv': _('Ex-dividend'), 'results': _('Results'), 'turnover': _('Turnover'), 'loadError': _('Chart data could not be loaded.'), 'kinds': kinds}|tojson }}
 });
 </script>
 {% endif %}

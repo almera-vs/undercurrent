@@ -9,6 +9,8 @@ POST to the Bot API; the token is read from the environment and never logged.
 from __future__ import annotations
 
 import html
+import importlib
+import inspect
 import json
 import logging
 import math
@@ -19,7 +21,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -28,7 +31,18 @@ import polars as pl
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup
 
-from undercurrent import gpw_calendar, i18n, lake, logos, pages, reactions, sectors, terms, xtb
+from undercurrent import (
+    feeds,
+    gpw_calendar,
+    i18n,
+    lake,
+    logos,
+    pages,
+    reactions,
+    sectors,
+    terms,
+    xtb,
+)
 
 log = logging.getLogger(__name__)
 WARSAW = ZoneInfo("Europe/Warsaw")
@@ -254,6 +268,10 @@ class SiteContext:
     moves: list[dict[str, Any]] = field(default_factory=list)
     # every stock beyond ±2 σ today with what was published about it (news_timeline.py)
     movers: list[dict[str, Any]] = field(default_factory=list)
+    # multi-year & quarterly financials per ISIN (financials.by_isin)
+    financials: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # insider activity history per ISIN (insider_history.by_isin)
+    insiders: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def headline_horizon(key: str, by_key_h: dict[tuple[str, int], dict[str, Any]]) -> int:
@@ -552,7 +570,12 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
             .head(6)
             .join(
                 reports.select(
-                    "report_id", "ticker", "short_name", "insider_role", "insider_value"
+                    "report_id",
+                    "ticker",
+                    "short_name",
+                    "insider_role",
+                    "insider_value",
+                    "insider_currency",
                 ),
                 on="report_id",
                 how="left",
@@ -581,18 +604,25 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
     from undercurrent import indicators, stock_export
 
     logo_files = logos.read_logos(data_dir)
-    tool = stock_export.build(
-        work,
-        day,
-        pages={e["report_id"] for e in events},
-        forecast=_forecast_rows(work, day),
-        indicators=indicators.latest(data_dir, day),
-        logos={isin: p.name for isin, p in logo_files.items()},
-    )
+    with_pages = {e["report_id"] for e in events}
+    cal_upcoming, cal_markers = _calendar_hooks(work, day)
+    build_kwargs: dict[str, Any] = {
+        "pages": with_pages,
+        "forecast": _forecast_rows(work, day),
+        "indicators": indicators.latest(data_dir, day),
+        "logos": {isin: p.name for isin, p in logo_files.items()},
+    }
+    build_params = inspect.signature(stock_export.build).parameters
+    if "upcoming_ex_isins" in build_params:
+        build_kwargs["upcoming_ex_isins"] = cal_upcoming
+    if "calendar_markers" in build_params:
+        build_kwargs["calendar_markers"] = cal_markers
+    tool = stock_export.build(work, day, **build_kwargs)
     links = xtb.read_links(data_dir)
     for meta in tool.stocks:
         meta["xtb_url"] = links.get(meta["isin"])
     slugs = tool.slug_by_isin
+    _attach_pick_slugs(pick_ctx, slugs)
     for item in (*feed, *events):
         item["stock_slug"] = slugs.get(item.get("isin") or "")
     from undercurrent import corp_calendar, ownership
@@ -602,6 +632,9 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
     calendar_ctx = corp_calendar.context(work, day, stock_meta, closes)
     movers_ctx = _movers(work, data_dir, day, slugs)
     owners_ctx = ownership.context(work, day, stock_meta)
+    _attach_owner_event_slugs(owners_ctx, with_pages)
+    financials_ctx = _financials_by_isin(data_dir, work, day)
+    insiders_ctx = _insiders_by_isin(reports, day, with_pages)
 
     runs_df = lake.read_state(data_dir, "runs")
     runs = runs_df.sort("started_at", descending=True).to_dicts() if runs_df is not None else []
@@ -701,7 +734,121 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
         reactions=reaction_rows,
         moves=moves,
         movers=movers_ctx,
+        financials=financials_ctx,
+        insiders=insiders_ctx,
     )
+
+
+def _attach_pick_slugs(pick_ctx: dict[str, Any] | None, slugs: dict[str, str]) -> None:
+    """Attach stock page slugs to the pick hero, top-10, and basket rows."""
+    if not pick_ctx:
+        return
+    if pick_ctx.get("pick"):
+        pick_ctx["pick"]["slug"] = slugs.get(pick_ctx["pick"].get("isin") or "")
+    for row in pick_ctx.get("top") or []:
+        row["slug"] = slugs.get(row.get("isin") or "")
+    basket = pick_ctx.get("basket")
+    if basket and basket.get("rows"):
+        for row in basket["rows"]:
+            row["slug"] = slugs.get(row.get("isin") or "")
+
+
+def _attach_owner_event_slugs(owners_ctx: dict[str, Any] | None, with_pages: set[str]) -> None:
+    """Attach internal event page slugs to recent threshold notices when a page exists."""
+    if not owners_ctx or not owners_ctx.get("recent"):
+        return
+    for row in owners_ctx["recent"]:
+        rid = row.get("report_id")
+        row["event_slug"] = rid.replace(":", "-") if rid and rid in with_pages else None
+
+
+def _calendar_hooks(work: Path, day: date) -> tuple[set[str], dict[str, list[dict[str, Any]]]]:
+    """Upcoming ex-dividend ISINs and chart calendar markers from gold calendar tables."""
+    from undercurrent import corp_calendar
+
+    gold = work / "gold"
+    upcoming: set[str] = set()
+    markers: dict[str, list[dict[str, Any]]] = {}
+    until = day + timedelta(days=corp_calendar.HORIZON_DAYS)
+    div_path = gold / corp_calendar.GOLD["dividends"]
+    if div_path.exists():
+        divs = pl.read_parquet(div_path)
+        if not divs.is_empty():
+            for r in divs.filter(pl.col("stage") != "none").iter_rows(named=True):
+                isin = r.get("isin")
+                ex_date = r.get("ex_date")
+                if not isin or ex_date is None:
+                    continue
+                if day < ex_date <= until:
+                    upcoming.add(str(isin))
+                dps = r.get("dps")
+                ccy = r.get("currency") or "PLN"
+                lbl = f"Ex-div {float(dps):.2f} {ccy}" if dps else "Ex-div"
+                markers.setdefault(str(isin), []).append(
+                    {"date": ex_date, "kind": "ex", "label": lbl}
+                )
+    sched_path = gold / corp_calendar.GOLD["report_dates"]
+    if sched_path.exists():
+        sched = pl.read_parquet(sched_path)
+        if not sched.is_empty():
+            period_names = {
+                "q1": "Q1",
+                "q2": "Q2",
+                "q3": "Q3",
+                "q4": "Q4",
+                "h1": "H1",
+                "annual": "Annual",
+            }
+            for r in sched.iter_rows(named=True):
+                isin = r.get("isin")
+                rdate = r.get("report_date")
+                if not isin or rdate is None:
+                    continue
+                p_lbl = period_names.get(str(r.get("period") or ""), str(r.get("period") or ""))
+                fy = r.get("fiscal_year")
+                lbl = f"{p_lbl} {fy}".strip() if fy else p_lbl or "Results"
+                markers.setdefault(str(isin), []).append(
+                    {"date": rdate, "kind": "results", "label": lbl}
+                )
+    for items in markers.values():
+        items.sort(key=lambda m: m["date"])
+    return upcoming, markers
+
+
+def _financials_by_isin(data_dir: Path, work: Path, day: date) -> dict[str, dict[str, Any]]:
+    """Multi-year and quarterly financials per ISIN (``financials.py``), empty if unavailable."""
+    try:
+        mod = importlib.import_module("undercurrent.financials")
+    except ImportError:
+        return {}
+    try:
+        by_isin_fn = getattr(mod, "by_isin", None)
+        if not callable(by_isin_fn):
+            return {}
+        res = by_isin_fn(data_dir, work, day)
+        return cast(dict[str, dict[str, Any]], res) if isinstance(res, dict) else {}
+    except Exception as exc:
+        log.warning("financials not built: %s: %s", type(exc).__name__, exc)
+        return {}
+
+
+def _insiders_by_isin(
+    reports: pl.DataFrame, day: date, with_pages: set[str]
+) -> dict[str, dict[str, Any]]:
+    """Insider activity history per ISIN (``insider_history.py``), empty if unavailable."""
+    try:
+        mod = importlib.import_module("undercurrent.insider_history")
+    except ImportError:
+        return {}
+    try:
+        by_isin_fn = getattr(mod, "by_isin", None)
+        if not callable(by_isin_fn):
+            return {}
+        res = by_isin_fn(reports, day, with_pages=with_pages)
+        return cast(dict[str, dict[str, Any]], res) if isinstance(res, dict) else {}
+    except Exception as exc:
+        log.warning("insider history not built: %s: %s", type(exc).__name__, exc)
+        return {}
 
 
 def _movers(work: Path, data_dir: Path, day: date, slugs: dict[str, str]) -> list[dict[str, Any]]:
@@ -946,6 +1093,7 @@ def _pick_context(
     reports: pl.DataFrame,
     by_key_h: dict[tuple[str, int], dict[str, Any]],
     events: list[dict[str, Any]],
+    slugs: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Everything the stock-of-the-week page shows, from ``gold/pick_*.parquet``."""
     gold = work / "gold"
@@ -1149,6 +1297,8 @@ def _pick_context(
             }
         )
     ctx["pick"]["reports"] = items
+    if slugs is not None:
+        _attach_pick_slugs(ctx, slugs)
     return ctx
 
 
@@ -1485,8 +1635,54 @@ def _env(lang: str = "en") -> Environment:
             },
         ),
         "sector_label": lambda k: sectors.LABELS[lang].get(k, k),
+        "stock_meta_desc": lambda s, row=None, val=None: _stock_meta_desc(s, row, val, lang),
+        "event_meta_desc": lambda e: _event_meta_desc(e, lang),
     }
     return env
+
+
+def _site_base_path(site_url: str) -> str:
+    """Normalized URL path prefix with leading and trailing ``/`` (e.g. ``/undercurrent/``)."""
+    raw = urlparse(site_url).path.strip("/")
+    return f"/{raw}/" if raw else "/"
+
+
+def _stock_meta_desc(
+    s: dict[str, Any],
+    row: dict[str, Any] | None,
+    val: dict[str, Any] | None,
+    lang: str,
+) -> str:
+    """Localized meta description for a stock analysis page."""
+    ticker = str(s.get("ticker") or s.get("isin") or "")
+    comp = pages.company_name(str(s.get("name") or ""))
+    head = f"{ticker} ({comp})" if comp and comp.upper() != ticker.upper() else ticker
+    market = "NewConnect" if s.get("market") == "NC" else "GPW"
+    bits = [head]
+    close = (row or {}).get("close")
+    if isinstance(close, int | float) and math.isfinite(float(close)):
+        bits.append(f"{i18n.group_digits(f'{float(close):,.2f}', lang)} PLN")
+    sector = str((val or {}).get("sector") or "").strip()
+    if sector:
+        bits.append(sector)
+    pe = (val or {}).get("pe")
+    if isinstance(pe, int | float) and math.isfinite(float(pe)) and float(pe) > 0:
+        pe_lbl = "C/Z" if lang == "pl" else "P/E"
+        bits.append(f"{pe_lbl} {i18n.group_digits(f'{float(pe):,.1f}', lang)}")
+    tail = i18n.tr(lang)("stock_meta_tail", m=market)
+    return f"{' · '.join(bits)} — {tail}"
+
+
+def _event_meta_desc(e: dict[str, Any], lang: str) -> str:
+    """Localized meta description for an ESPI/EBI event page."""
+    ticker = str(e.get("ticker") or e.get("short_name") or "—")
+    label_key = str(e.get("label_key") or e.get("signal_key") or e.get("signal_type") or "other")
+    sig_label = label_for(label_key, lang)
+    pub_date = e.get("pub_date") or str(e.get("published_at_local") or "")[:10]
+    fact = " ".join(_fact_line(e, lang).split())
+    prefix = f"{ticker} · {sig_label} ({pub_date}): " if pub_date else f"{ticker} · {sig_label}: "
+    desc = prefix + fact
+    return f"{desc[:199].rstrip()}…" if len(desc) > 200 else desc
 
 
 def tip(text: Any, definition: str) -> Markup:
@@ -1514,6 +1710,7 @@ def icon_html(
 def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
     """Render every page of one language. Polish lives at the root, others in ``<lang>/``."""
     default = lang == i18n.DEFAULT_LANG
+    other_code = "en" if default else i18n.DEFAULT_LANG
     base = out if default else out / lang
     (base / "event").mkdir(parents=True, exist_ok=True)
     env = _env(lang)
@@ -1522,47 +1719,78 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
     )
     up = "" if default else "../"  # from a top-level page of this language to the site root
     written: list[Path] = []
+    _ = i18n.tr(lang)
 
     def write(name: str, template: str, depth: int = 0, **kw: Any) -> None:
         to_lang_root = "../" * depth
         to_site_root = to_lang_root + up
         other = f"{to_site_root}en/{name}" if default else f"{to_site_root}{name}"
-        text = env.get_template(template).render(
-            ctx=ctx,
-            root=to_lang_root,
-            assets=to_site_root,
-            other_lang_url=other,
-            other_lang="en" if default else i18n.DEFAULT_LANG,
-            **kw,
-        )
+        canon = feeds.canonical_url(ctx.site_url, name, lang)
+        other_abs = feeds.canonical_url(ctx.site_url, name, other_code)
+        default_abs = feeds.canonical_url(ctx.site_url, name, i18n.DEFAULT_LANG)
+        render_kw: dict[str, Any] = {
+            "ctx": ctx,
+            "root": to_lang_root,
+            "assets": to_site_root,
+            "other_lang_url": other,
+            "other_lang": other_code,
+            "canonical_url": canon,
+            "other_lang_abs_url": other_abs,
+            "default_lang_abs_url": default_abs,
+        }
+        render_kw.update(kw)
+        text = env.get_template(template).render(**render_kw)
         (base / name).write_text(text, encoding="utf-8")
         written.append(base / name)
 
     tool = ctx.tool
     kinds = {k: label_for(k, lang) for k in i18n.SIGNAL_LABELS[lang]}
-    write("index.html", "market.html", page="market", kinds=kinds)
+    market_desc = _("meta_market")
+    write(
+        "index.html",
+        "market.html",
+        page="market",
+        kinds=kinds,
+        json_ld=feeds.site_json_ld(ctx.site_url, lang, market_desc),
+    )
     write("reports.html", "today.html", page="reports")
     write("screener.html", "screener.html", page="screener")
     if tool is not None:
         (base / "stock").mkdir(parents=True, exist_ok=True)
         rows = {r["isin"]: r for r in tool.screener}
+        peers_map: dict[str, list[dict[str, Any]]] = getattr(tool, "peers", None) or {}
         for st in tool.stocks:
+            stock_rel = f"stock/{st['slug']}.html"
+            stock_url = feeds.canonical_url(ctx.site_url, stock_rel, lang)
+            row = rows.get(st["isin"])
+            val = tool.valuation.get(st["isin"])
+            stock_desc = _stock_meta_desc(st, row, val, lang)
             write(
-                f"stock/{st['slug']}.html",
+                stock_rel,
                 "stock.html",
                 depth=1,
                 page="stock",
                 s=st,
-                row=rows.get(st["isin"]),
+                row=row,
                 rk=tool.risk.get(st["isin"]),
-                val=tool.valuation.get(st["isin"]),
+                val=val,
                 kinds=kinds,
                 cal=(ctx.calendar or {}).get("by_isin", {}).get(st["isin"], []),
                 own=(ctx.owners or {}).get("by_isin", {}).get(st["isin"], []),
+                fin=ctx.financials.get(st["isin"]),
+                peers=peers_map.get(st["isin"], []),
+                div_hist=(ctx.calendar or {}).get("history_by_isin", {}).get(st["isin"], []),
+                insiders=ctx.insiders.get(st["isin"]),
+                json_ld=feeds.stock_json_ld(ctx.site_url, lang, st, stock_url, stock_desc),
             )
     for h in ctx.stats:
         write(f"signals-{h}d.html", "signals.html", page="signals", horizon=h)
-    shutil.copy(base / f"signals-{HORIZON_DEFAULT}d.html", base / "signals.html")
+    default_sig = base / f"signals-{HORIZON_DEFAULT}d.html"
+    if default_sig.exists():
+        shutil.copy(default_sig, base / "signals.html")
+        written.append(base / "signals.html")
+    else:
+        write("signals.html", "signals.html", page="signals", horizon=HORIZON_DEFAULT)
     write("pipeline.html", "pipeline.html", page="pipeline")
     write("archive.html", "archive.html", page="archive")
     write("glossary.html", "glossary.html", page="glossary")
@@ -1571,7 +1799,24 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
     write("calendar.html", "calendar.html", page="calendar")
     write("owners.html", "owners.html", page="owners")
     for e in ctx.events:
-        write(f"event/{e['slug']}.html", "event.html", depth=1, page="event", e=e, kinds=kinds)
+        event_rel = f"event/{e['slug']}.html"
+        event_url = feeds.canonical_url(ctx.site_url, event_rel, lang)
+        event_desc = _event_meta_desc(e, lang)
+        write(
+            event_rel,
+            "event.html",
+            depth=1,
+            page="event",
+            e=e,
+            kinds=kinds,
+            json_ld=feeds.event_json_ld(ctx.site_url, lang, e, event_url, event_desc),
+        )
+    feed_file = base / "feed.xml"
+    feed_file.write_text(feeds.render_atom_feed(ctx, lang), encoding="utf-8")
+    written.append(feed_file)
+    cal_file = base / "calendar.ics"
+    cal_file.write_text(feeds.render_calendar_ics(ctx, lang), encoding="utf-8", newline="")
+    written.append(cal_file)
     return written
 
 
@@ -1580,13 +1825,48 @@ def render_site(ctx: SiteContext, out: Path) -> list[Path]:
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(SITE_DIR / "static", out / "static")
+    favicon_ico = SITE_DIR / "static" / "favicon.ico"
+    if favicon_ico.exists():
+        shutil.copy(favicon_ico, out / "favicon.ico")
     if ctx.tool is not None and ctx.tool.staging.exists():
         shutil.copytree(ctx.tool.staging, out / "data")
     if ctx.logos:
         (out / "logos").mkdir()
         for src in ctx.logos.values():
             shutil.copy(src, out / "logos" / src.name)
-    written = [p for lang in i18n.LANGS for p in _render_lang(ctx, out, lang)]
+    by_lang = {lang: _render_lang(ctx, out, lang) for lang in i18n.LANGS}
+    written = [p for lang in i18n.LANGS for p in by_lang[lang]]
+
+    base_path = _site_base_path(ctx.site_url)
+    env_404 = _env(i18n.DEFAULT_LANG)
+    env_404.globals["icon"] = lambda isin, ticker, assets, big=False: icon_html(
+        ctx.logos.get(isin or ""), ticker, assets, big=big
+    )
+    not_found = out / "404.html"
+    not_found.write_text(
+        env_404.get_template("404.html").render(
+            ctx=ctx,
+            page="not_found",
+            root=base_path,
+            assets=base_path,
+            other_lang="en",
+            other_lang_url=f"{base_path}en/index.html",
+        ),
+        encoding="utf-8",
+    )
+    written.append(not_found)
+
+    pl_rel_paths = [
+        p.relative_to(out).as_posix() for p in by_lang[i18n.DEFAULT_LANG] if p.suffix == ".html"
+    ]
+    robots_file = out / "robots.txt"
+    robots_file.write_text(feeds.render_robots(ctx.site_url), encoding="utf-8")
+    written.append(robots_file)
+    sitemap_file = out / "sitemap.xml"
+    sitemap_file.write_text(
+        feeds.render_sitemap(ctx.site_url, pl_rel_paths, ctx.day), encoding="utf-8"
+    )
+    written.append(sitemap_file)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     return written
 

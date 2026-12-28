@@ -1403,6 +1403,122 @@ PL: dict[str, str] = {
         "każdego słowa nazwy, bez form prawnych, co przetrwa odmianę („Pawła Knopika” to „Paweł "
         "Knopik”). Duże fundusze emerytalne i inwestycyjne łączymy po nazwie grupy."
     ),
+    # theme toggle, cross-links, screener upgrades, chart controls & stock panels
+    "Toggle theme": "Zmień motyw",
+    "report": "raport",
+    "event": "zdarzenie",
+    "Ex-dividend ahead": "Nadchodząca dywidenda",
+    "All sectors": "Wszystkie sektory",
+    "Sector groups": "Grupy sektorów",
+    "Sectors": "Sektory",
+    "Beta to TBSP": "Beta do TBSP",
+    "Export CSV": "Eksportuj CSV",
+    "Show all": "Pokaż wszystkie",
+    "Show 100 per page": "Pokaż 100 na stronę",
+    "Reset": "Resetuj",
+    "Pagination": "Stronicowanie",
+    "Page {p} of {pages}": "Strona {p} z {pages}",
+    "Range filters": "Filtry zakresowe",
+    "Min market cap (M PLN)": "Min. kapitalizacja (mln zł)",
+    "Min div. yield (%)": "Min. stopa dywidendy (%)",
+    "Max P/E": "Maks. C/Z",
+    "Min F-score": "Min. F-score",
+    "Min RSI": "Min. RSI",
+    "Max RSI": "Maks. RSI",
+    "Compare": "Porównaj",
+    "None": "Brak",
+    "vs Sector": "wobec sektora",
+    "Markers": "Znaczniki",
+    "Insider buy": "Zakup insidera",
+    "Insider sell": "Sprzedaż insidera",
+    "Financial history": "Historia finansowa",
+    "Annual": "Roczne",
+    "Quarterly": "Kwartalne",
+    "Year": "Rok",
+    "Period": "Okres",
+    "Revenue": "Przychody",
+    "Net profit": "Zysk netto",
+    "Equity": "Kapitał własny",
+    "Sector peers": "Spółki z sektora",
+    "Dividend history": "Historia dywidend",
+    "Stage": "Status",
+    "Verified": "Zgodność",
+    "Insider activity, last 12 months": "Transakcje insiderów, ostatnie 12 miesięcy",
+    "Buys": "Zakupy",
+    "Sells": "Sprzedaże",
+    "Net (PLN)": "Saldo (PLN)",
+    "distinct buyers": "różnych kupujących",
+    "distinct sellers": "różnych sprzedających",
+    "Side": "Strona",
+    "Price": "Cena",
+    # SEO, feeds, calendar subscription & 404
+    "Undercurrent · Reports feed": "Undercurrent · Kanał raportów",
+    "RSS / Atom": "RSS / Atom",
+    "Calendar (.ics)": "Kalendarz (.ics)",
+    "Subscribe (.ics)": "Subskrybuj (.ics)",
+    "Page not found": "Nie znaleziono strony",
+    "Focus stock search": "Szukaj spółki",
+    "not_found_body": (
+        "Ta strona nie istnieje, raport zdarzenia jest starszy niż 30 sesji i wypadł z archiwum "
+        "albo ticker spółki został wycofany z obrotu lub zmieniony."
+    ),
+    "not_found_search_hint": (
+        "Użyj wyszukiwarki spółek na górnym pasku, aby przejść do wybranej spółki, lub wybierz "
+        "jedną z sekcji poniżej."
+    ),
+    "meta_404": (
+        "Nie znaleziono strony — wyszukaj spółkę z GPW lub NewConnect albo przejdź do rynku, "
+        "skanera, raportów, sygnałów i kalendarza."
+    ),
+    "meta_market": (
+        "GPW i NewConnect po zamknięciu sesji: reżim zmienności WIG, szerokość rynku, rotacja "
+        "sektorów, skaner spółek i wieczorne raporty ESPI/EBI."
+    ),
+    "stock_meta_tail": "kurs, wykres, finanse, dywidendy i raporty ESPI/EBI na {m}.",
+    "meta_screener": (
+        "Skaner wszystkich spółek GPW i NewConnect: filtruj według wyceny, F-score Piotroskiego, "
+        "RSI, trendu, zmienności, zakupów insiderów i prognozy modelu."
+    ),
+    "meta_reports": (
+        "Dzisiejsze raporty ESPI i EBI z GPW oraz NewConnect: transakcje insiderów, "
+        "zawiadomienia o progach akcjonariatu, informacje poufne i duże ruchy cen."
+    ),
+    "meta_signals": (
+        "Wyniki badań zdarzeń na GPW i NewConnect: które typy raportów ESPI i układy na wykresie "
+        "działają poza próbą po kosztach transakcji."
+    ),
+    "meta_signals_h": (
+        "Wyniki badań zdarzeń w horyzoncie {h} sesji na GPW i NewConnect: które typy raportów "
+        "ESPI i układy na wykresie działają poza próbą po kosztach transakcji."
+    ),
+    "meta_calendar": (
+        "Kalendarz GPW i NewConnect na najbliższe 45 dni: dni bez dywidendy, wypłaty dywidend, "
+        "terminy raportów okresowych i walne zgromadzenia."
+    ),
+    "meta_pick": (
+        "Cotygodniowy ilościowy ranking spółek i koszyk 15 płynnych spółek z WIG, wraz z testem "
+        "walk-forward poza próbą i zapisem wyników na żywo."
+    ),
+    "meta_owners": (
+        "Znaczni akcjonariusze posiadający co najmniej 5% głosów na GPW i NewConnect, ostatnie "
+        "zawiadomienia z art. 69 oraz najwięksi inwestorzy na rynku."
+    ),
+    "meta_archive": (
+        "Archiwum ostatnich wieczornych podsumowań sygnałów z GPW i NewConnect wraz z wynikami "
+        "poszczególnych zdarzeń względem WIG od momentu wejścia."
+    ),
+    "meta_how": (
+        "Metodologia Undercurrent: źródła danych, kursy skorygowane, statystyka badań zdarzeń, "
+        "koszty transakcji, wycena i modele ryzyka."
+    ),
+    "meta_glossary": (
+        "Przystępny słowniczek pojęć rynkowych, statystycznych, wyceny i ryzyka używanych w "
+        "analizach GPW i NewConnect w serwisie Undercurrent."
+    ),
+    "meta_pipeline": (
+        "Status wieczornego procesu przetwarzania danych, terminowość publikacji, liczba "
+        "pobranych raportów ESPI/EBI i dziennik przebiegów Undercurrent."
+    ),
 }
 
 EN_OVERRIDES: dict[str, str] = {
@@ -1964,6 +2080,67 @@ EN_OVERRIDES: dict[str, str] = {
         "Knopika” is “Paweł Knopik”). Large pension and investment funds are matched by their "
         "group's name."
     ),
+    "not_found_body": (
+        "This page does not exist, the event report is older than 30 sessions and has rolled off "
+        "the archive, or the stock ticker was delisted or renamed."
+    ),
+    "not_found_search_hint": (
+        "Use the stock search box in the top bar to jump to any listed company, or pick a "
+        "section below."
+    ),
+    "meta_404": (
+        "Page not found — search GPW and NewConnect stocks or browse Undercurrent's market "
+        "dashboard, screener, reports, signals, and calendar."
+    ),
+    "meta_market": (
+        "Warsaw Stock Exchange (GPW) and NewConnect after the close: WIG stress regime, market "
+        "breadth, sector rotation, stock screener, and nightly ESPI/EBI filings."
+    ),
+    "stock_meta_tail": "price, chart, financials, dividends and ESPI/EBI reports on {m}.",
+    "meta_screener": (
+        "Screen all GPW and NewConnect stocks by valuation, Piotroski F-score, RSI, trend, "
+        "volatility, insider buying, and model forecast."
+    ),
+    "meta_reports": (
+        "Tonight's ESPI and EBI filings from GPW and NewConnect: insider trades, shareholder "
+        "threshold notices, inside information, and big price moves."
+    ),
+    "meta_signals": (
+        "Event-study results on GPW and NewConnect: which ESPI report types and chart setups "
+        "hold up out of sample after trading costs."
+    ),
+    "meta_signals_h": (
+        "Event-study results over {h} sessions on GPW and NewConnect: which ESPI report types "
+        "and chart setups hold up out of sample after trading costs."
+    ),
+    "meta_calendar": (
+        "Upcoming GPW and NewConnect ex-dividend dates, dividend payouts, periodic report "
+        "schedules, and general meetings for the next 45 days."
+    ),
+    "meta_pick": (
+        "Weekly quantitative stock ranking and 15-stock basket for liquid WIG companies, with "
+        "out-of-sample walk-forward backtest and live track record."
+    ),
+    "meta_owners": (
+        "Major shareholders holding 5% or more of votes on GPW and NewConnect, recent Art. 69 "
+        "threshold crossings, and cross-market institutional stakes."
+    ),
+    "meta_archive": (
+        "Archive of recent nightly GPW and NewConnect signal digests and how each reported "
+        "event has performed against WIG since entry."
+    ),
+    "meta_how": (
+        "Methodology behind Undercurrent: data sources, adjusted prices, event-study statistics, "
+        "trading cost assumptions, valuation yields, and risk models."
+    ),
+    "meta_glossary": (
+        "Plain-language glossary of market, statistical, valuation, and risk terms used across "
+        "Undercurrent's GPW and NewConnect analysis."
+    ),
+    "meta_pipeline": (
+        "Nightly data pipeline status, freshness SLO compliance, ESPI/EBI ingestion counts, and "
+        "historical run logs for Undercurrent."
+    ),
 }
 
 # Polish plural forms: (1, 2–4, 5+), keyed by the English singular.
@@ -2393,8 +2570,9 @@ def num(x: float | None, lang: str = "en") -> str:
 
 def short_pln(x: float | None, lang: str = "en") -> str:
     """``772800`` → ``773k`` (en) / ``773 tys.`` (pl); ``5.7e10`` → ``56.9bn`` / ``56,9 mld``."""
-    if x is None:
+    if _bad(x):
         return "—"
+    assert x is not None
     if abs(x) >= 1e9:
         return f"{x / 1e9:.1f}bn" if lang != "pl" else f"{x / 1e9:.1f} mld".replace(".", ",")
     if abs(x) >= 1e6:

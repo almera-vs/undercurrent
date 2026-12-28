@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Archive · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_archive') }}{% endblock %}
 {% block main %}
 {% set total = ctx.archive|sum(attribute='events', start=[])|length %}
 <section class="hero">

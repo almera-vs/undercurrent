@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% set page = 'not_found' %}
+{% block title %}404 · {{ _('Page not found') }} · Undercurrent{% endblock %}
+{% block meta_desc %}{{ _('meta_404') }}{% endblock %}
+{% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% block main %}
+<section class="not-found">
+  <p class="eyebrow">404</p>
+  <h1>{{ _('Page not found') }}</h1>
+  <p>{{ _('not_found_body') }}</p>
+  <p>{{ _('not_found_search_hint') }}</p>
+  {% if lang == 'pl' %}
+  <p class="small" lang="en">Page not found — event pages older than 30 sessions roll off the archive, and delisted tickers may have moved. Use the stock search box above or jump to a section below.</p>
+  {% else %}
+  <p class="small" lang="pl">Nie znaleziono strony — strony zdarzeń starszych niż 30 sesji wypadają z archiwum. Użyj wyszukiwarki spółek na górze lub przejdź do sekcji poniżej.</p>
+  {% endif %}
+  <div class="not-found-actions">
+    <a class="btn" href="{{ root }}index.html">{{ _('Market') }}</a>
+    <a class="btn btn-ghost" href="{{ root }}screener.html">{{ _('Screener') }}</a>
+    <a class="btn btn-ghost" href="{{ root }}reports.html">{{ _('Reports') }}</a>
+    <a class="btn btn-ghost" href="{{ root }}signals.html">{{ _('Signals') }}</a>
+    <a class="btn btn-ghost" href="{{ root }}calendar.html">{{ _('Calendar') }}</a>
+    <label class="btn btn-ghost" for="jump-q">{{ _('Focus stock search') }}</label>
+  </div>
+</section>
+{% endblock %}

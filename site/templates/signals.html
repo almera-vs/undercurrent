@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Signals · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_signals_h', h=horizon) if horizon is defined else _('meta_signals') }}{% endblock %}
 {% block main %}
 {% set rows = ctx.stats[horizon] %}
 <section class="hero">

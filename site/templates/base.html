@@ -4,19 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Undercurrent{% endblock %}</title>
-<meta name="description" content="{{ _('pitch_meta') }}">
+{% set _desc %}{% block meta_desc %}{{ _('pitch_meta') }}{% endblock %}{% endset %}
+<meta name="description" content="{{ _desc|trim }}">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Undercurrent">
-<meta property="og:title" content="{{ self.title() }}">
-<meta property="og:description" content="{{ _('pitch_meta') }}">
+<meta property="og:title" content="{{ self.title()|trim }}">
+<meta property="og:description" content="{{ _desc|trim }}">
 <meta property="og:image" content="{{ ctx.site_url.rstrip('/') }}/static/og.jpg">
 <meta property="og:locale" content="{{ 'pl_PL' if lang == 'pl' else 'en_GB' }}">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="alternate" hreflang="{{ other_lang }}" href="{{ other_lang_url }}">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap&subset=latin-ext" rel="stylesheet">
+<link rel="icon" type="image/svg+xml" href="{{ assets }}static/favicon.svg">
+<link rel="icon" href="{{ assets }}static/favicon.ico" sizes="any">
+{% if canonical_url %}
+<link rel="canonical" href="{{ canonical_url }}">
+<meta property="og:url" content="{{ canonical_url }}">
+<link rel="alternate" hreflang="{{ lang }}" href="{{ canonical_url }}">
+<link rel="alternate" hreflang="{{ other_lang }}" href="{{ other_lang_abs_url }}">
+<link rel="alternate" hreflang="x-default" href="{{ default_lang_abs_url }}">
+{% endif %}
+{% block robots %}{% if page == 'not_found' %}<meta name="robots" content="noindex">{% endif %}{% endblock %}
+<link rel="alternate" type="application/atom+xml" title="{{ _('Undercurrent · Reports feed') }}" href="{{ root }}feed.xml">
+<script>(function(){var t=null;try{t=localStorage.getItem('uc_theme');}catch(e){}if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}document.documentElement.dataset.theme=t;})();</script>
 <link rel="stylesheet" href="{{ assets }}static/style.css?v={{ ctx.day }}">
+{% block json_ld %}{% if json_ld %}<script type="application/ld+json">{{ json_ld|tojson }}</script>{% endif %}{% endblock %}
 </head>
 <body>
 <a class="skip" href="#main">{{ _('Skip to content') }}</a>
@@ -50,6 +60,7 @@
   </form>
   {% set st = ctx.run.get('status', 'unknown') %}
   <span class="pill status-{{ st }}"><i></i>{{ _({'ok': 'Fresh', 'degraded': 'Degraded', 'failed': 'Failed'}.get(st, 'Unknown')) }}<span class="pill-run">· {{ _('run') }} {{ ctx.run.finished_at.astimezone(tz).strftime('%d.%m %H:%M') if ctx.run.get('finished_at') else '—' }}</span></span>
+  <button type="button" class="theme-toggle" id="theme-toggle" aria-label="{{ _('Toggle theme') }}" title="{{ _('Toggle theme') }}">◐</button>
   <a class="lang" href="{{ other_lang_url }}" hreflang="{{ other_lang }}" lang="{{ other_lang }}">{{ other_lang|upper }}</a>
 </header>
 <main id="main"{% block main_class %}{% endblock %}>
@@ -60,8 +71,14 @@
   <a href="{{ root }}how.html">{{ _('How it works') }}</a> ·
   <a href="{{ root }}glossary.html">{{ _('Glossary') }}</a> ·
   {{ _('Source') }}: <a href="https://github.com/almera-vs/undercurrent">github.com/almera-vs/undercurrent</a>.</p>
+  <p class="feed-links">
+    <a href="{{ root }}feed.xml">{{ _('RSS / Atom') }}</a>
+    <span aria-hidden="true">·</span>
+    <a href="{{ root }}calendar.ics">{{ _('Calendar (.ics)') }}</a>
+  </p>
   {% block footer_extra %}{% endblock %}
 </footer>
+<script src="{{ assets }}static/js/theme.js?v={{ ctx.day }}" defer></script>
 <script src="{{ assets }}static/js/terms.js?v={{ ctx.day }}" defer></script>
 <script src="{{ assets }}static/js/search.js?v={{ ctx.day }}" defer></script>
 <script>window.UC_SEARCH = {{ {'url': assets ~ 'data/search.json?v=' ~ ctx.day, 'stockBase': root ~ 'stock/', 'logoBase': assets ~ 'logos/', 'none': _('No stock found'), 'all': _('All results in the screener')}|tojson }};</script>

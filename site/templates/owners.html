@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Shareholders · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_owners') }}{% endblock %}
 {% macro sym(st) %}<a href="stock/{{ st.slug }}.html" class="sym-link">{{ icon(st.isin, st.ticker, assets) }}<span class="tick-sym">{{ st.ticker }}</span></a>{% endmacro %}
 {% macro stake(x) %}{% if x is not none %}{{ x|decimal(2) }}%{% else %}<span class="muted">—</span>{% endif %}{% endmacro %}
 {% block main %}
@@ -34,7 +35,7 @@
       <td>{% if r.name %}{{ r.name }}{% else %}<span class="muted">{{ _('not named in the text') }}</span>{% endif %}</td>
       <td class="r mono">{{ stake(r.pct_before) }}</td>
       <td class="r mono">{% if r.direction %}<span class="{{ 'up' if r.direction == 'up' else 'down' }}" aria-label="{{ _('up') if r.direction == 'up' else _('down') }}">{{ '▲' if r.direction == 'up' else '▼' }}</span> {% endif %}{{ stake(r.pct_after) }}{% if r.pct_after is none and r.threshold %} <small class="muted">{{ _('across {t}%', t=r.threshold|decimal(0)) }}</small>{% endif %}</td>
-      <td>{% if r.source_url %}<a class="ext small" href="{{ r.source_url }}" rel="noopener" lang="pl">{{ _('report') }} ↗</a>{% endif %}</td>
+      <td class="small">{% if r.event_slug %}<a href="event/{{ r.event_slug }}.html">{{ _('event') }}</a>{% if r.source_url %} · {% endif %}{% endif %}{% if r.source_url %}<a class="ext" href="{{ r.source_url }}" rel="noopener" lang="pl">{{ _('report') }} ↗</a>{% endif %}</td>
     </tr>
     {% endfor %}
     </tbody>
