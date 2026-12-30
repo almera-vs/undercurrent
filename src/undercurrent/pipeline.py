@@ -232,6 +232,19 @@ def snapshot_gold(data_dir: Path, stats_path: Path, day: date) -> None:
     lake.append_partition(data_dir, "gold", "signal_stats", day, df)
 
 
+def _had_prior_no_session(data_dir: Path, day: date, started_at: datetime) -> bool:
+    """True when an earlier run for ``day`` already logged a missing GPW session."""
+    runs = lake.read_state(data_dir, "runs")
+    if runs is None or runs.height == 0:
+        return False
+    prev = runs.filter(
+        (pl.col("run_date") == day)
+        & (pl.col("started_at") != started_at)
+        & pl.col("notes").fill_null("").str.contains("no GPW session")
+    )
+    return prev.height > 0
+
+
 def run_day(
     day: date,
     *,
@@ -307,6 +320,7 @@ def run_day(
             res.finished_at = clock()
             _record_run(data_dir, res)
             no_session = any(n.startswith("no GPW session") for n in res.notes)
+            already_alerted = no_session and _had_prior_no_session(data_dir, day, res.started_at)
             pub.publish(
                 work_dir,
                 data_dir,
@@ -314,12 +328,12 @@ def run_day(
                 out=site_dir,
                 digest_dir=digest_dir,
                 send=send_digest and not no_session and not closed,
-                digest=not closed,
+                digest=not closed and not no_session,
             )
-            if no_session:
+            if no_session and not already_alerted:
                 alert_ok = pub.send_alert(
                     f"No GPW session data for {day} (holiday, or the archive is late). "
-                    "No digest tonight."
+                    "Will retry on the next run."
                 )
                 if not alert_ok and pub.has_telegram_env():
                     raise RuntimeError(f"Telegram no-session alert delivery failed for {day}")

@@ -518,13 +518,15 @@ def _calendar_event_text(entry: dict[str, Any], lang: str) -> tuple[str, str]:
     """Build ``(summary, description)`` for one ``corp_calendar`` entry."""
     lang_key = _norm_lang(lang)
     s = _FEED_STRINGS[lang_key]
-    stock = entry.get("stock") if isinstance(entry.get("stock"), dict) else {}
+    raw_stock = entry.get("stock")
+    stock: dict[str, Any] = raw_stock if isinstance(raw_stock, dict) else {}
     ticker = str(stock.get("ticker") or entry.get("isin") or "—")
     name = str(stock.get("name") or ticker)
     kind = str(entry.get("kind") or "")
 
     if kind in ("ex", "pay"):
-        div = entry.get("div") if isinstance(entry.get("div"), dict) else {}
+        raw_div = entry.get("div")
+        div: dict[str, Any] = raw_div if isinstance(raw_div, dict) else {}
         ccy = str(div.get("currency") or "PLN")
         dps_txt = _format_dps(div.get("dps"), ccy, lang_key)
         action = s["ex_div"] if kind == "ex" else s["pay_div"]
@@ -616,7 +618,8 @@ def render_calendar_ics(ctx: Any, lang: str = "pl") -> str:
                 seen_uids.add(uid)
 
                 summary, description = _calendar_event_text(entry, lang_key)
-                stock = entry.get("stock") if isinstance(entry.get("stock"), dict) else {}
+                raw_stock = entry.get("stock")
+                stock: dict[str, Any] = raw_stock if isinstance(raw_stock, dict) else {}
                 slug = stock.get("slug")
                 rel = f"stock/{slug}.html" if slug else "calendar.html"
                 url = canonical_url(site_url, rel, lang_key)

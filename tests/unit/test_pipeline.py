@@ -288,3 +288,60 @@ def test_a_missed_indicators_table_is_a_note_not_a_degraded_run():
     res = pipeline.RunResult(run_date=DAY, started_at=datetime(2026, 11, 6, 17, tzinfo=UTC))
     res.notes.append(f"{pipeline.INDICATORS_NOTE} (ConnectTimeout)")
     assert res.problems == []
+
+
+def test_no_gpw_session_skips_digest_file_and_deduplicates_alert(tmp_path, monkeypatch):
+    """Late GPW archive leaves no digest file (so the gate retries) and alerts only once."""
+    from undercurrent import publish as pub
+    from undercurrent import study, transform
+
+    lake_dir = tmp_path / "lake"
+    work_dir = tmp_path / "work"
+    pub_calls: list[dict[str, object]] = []
+    alerts: list[str] = []
+
+    monkeypatch.setattr(pipeline, "_ingest_report_days", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_collect_forms", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        pipeline,
+        "_fill_price_gaps",
+        lambda _c, _r, d, res: res.notes.append(f"no GPW session data for {d}"),
+    )
+    monkeypatch.setattr(pipeline, "_wait_for_nc", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_ingest_indicators", lambda *a, **kw: None)
+    monkeypatch.setattr(transform, "build", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_check_quarantined_day", lambda *a, **kw: None)
+    monkeypatch.setattr(study, "run_study", lambda *a, **kw: work_dir / "stats.parquet")
+    monkeypatch.setattr(pipeline, "snapshot_gold", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_setups", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_market_state", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_news", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_reactions", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_calendar_and_owners", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_run_pick", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline, "_refresh_xtb_links", lambda *a, **kw: None)
+    monkeypatch.setattr(pub, "publish", lambda *a, **kw: pub_calls.append(kw))
+    monkeypatch.setattr(pub, "send_alert", lambda msg: alerts.append(msg) or True)
+
+    with _client(tmp_path, _site(nc_available_after=None)) as c:
+        rc1 = pipeline.run_day(
+            DAY,
+            data_dir=lake_dir,
+            work_dir=work_dir,
+            client=c,
+            clock=FakeClock(datetime(2026, 11, 6, 17, 40, tzinfo=UTC)),
+            forms_catch_up_s=0,
+        )
+        rc2 = pipeline.run_day(
+            DAY,
+            data_dir=lake_dir,
+            work_dir=work_dir,
+            client=c,
+            clock=FakeClock(datetime(2026, 11, 6, 18, 40, tzinfo=UTC)),
+            forms_catch_up_s=0,
+        )
+
+    assert rc1 == 0 and rc2 == 0
+    assert len(pub_calls) == 2
+    assert all(call["digest"] is False and call["send"] is False for call in pub_calls)
+    assert len(alerts) == 1
