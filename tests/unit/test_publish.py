@@ -259,7 +259,7 @@ def test_today_is_one_list_newest_first_with_every_reports_type():
             .get_template("today.html")
             .render(ctx=ctx, root="", assets="", other_lang_url="", other_lang="en", page="today")
         )
-        rows = re.findall(r'<li data-type="(\w+)">(.*?)</li>', html, re.S)
+        rows = re.findall(r'<li data-type="(\w+)"[^>]*>(.*?)</li>', html, re.S)
         assert [t for t, _ in rows] == ["inside", "other", "insider"]  # newest first, as given
         for (_, body), it in zip(rows, feed, strict=True):
             assert 'class="chip chip-' in body  # every report says its type
