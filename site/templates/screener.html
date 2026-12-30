@@ -74,6 +74,9 @@
   <div class="scr-toolbar">
     <p class="muted small scr-count" aria-live="polite"></p>
     <div class="scr-actions">
+      <button type="button" class="btn btn-ghost watch-filter-btn" data-watch-filter aria-pressed="false">★ {{ _('Watchlist') }} <span class="mono">(<span data-watch-count>0</span>)</span></button>
+      <button type="button" class="btn btn-ghost" data-wl-export>{{ _('Export watchlist') }}</button>
+      <button type="button" class="btn btn-ghost" data-wl-import>{{ _('Import watchlist') }}</button>
       <button type="button" class="btn btn-ghost scr-reset">{{ _('Reset') }}</button>
       <button type="button" class="btn btn-ghost scr-csv">{{ _('Export CSV') }}</button>
     </div>

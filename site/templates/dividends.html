@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% block title %}{{ _('Dividends · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_dividends') }}{% endblock %}
+{% macro sym(st) %}<a href="stock/{{ st.slug }}.html" class="sym-link">{{ icon(st.isin, st.ticker, assets) }}<span class="tick-sym">{{ st.ticker }}</span></a>{% endmacro %}
+{% macro stage_badge(s) %}<span class="badge {{ 'badge-thin' if s == 'proposed' else 'badge-ok' }}">{{ _({'resolved': 'approved', 'proposed': 'proposed', 'interim': 'interim', 'past': 'paid'}.get(s, s)) }}</span>{% endmacro %}
+{% block main %}
+{% set c = ctx.calendar %}
+{% set hub = (c.hub if c and c.hub is defined else []) or [] %}
+<section class="hero">
+  <div>
+    <p class="eyebrow">{{ _('Dividends') }} · GPW + NewConnect</p>
+    <h1>{{ _('Dividends') }}</h1>
+  </div>
+  <p class="lede">{{ _('dividends_hub_lede') }}</p>
+</section>
+{% if not c %}
+<section class="panel"><p class="muted">{{ _('The calendar has not been built yet tonight.') }}</p></section>
+{% elif not hub %}
+<section class="panel"><p class="muted">{{ _('No dividend history in the data yet.') }}</p></section>
+{% else %}
+{% set upcoming_n = hub|selectattr('upcoming')|list|length %}
+{% set yields = hub|selectattr('yield')|map(attribute='yield')|list %}
+{% set max_yield = (yields|max) if yields else none %}
+{% set streaks = hub|map(attribute='streak')|select|list %}
+{% set max_streak = (streaks|max) if streaks else 0 %}
+<div class="kpis">
+  <div class="kpi"><span>{{ _('Upcoming ex-dates') }}</span><b class="mono">{{ upcoming_n }}</b><small>{{ _('{n} dividend payers on record', n=hub|length) }}</small></div>
+  <div class="kpi"><span>{{ term('dy', _('Highest yield')) }}</span><b class="mono">{% if max_yield is not none %}{{ max_yield|share }}{% else %}—{% endif %}</b><small>{{ _('at latest close (PLN)') }}</small></div>
+  <div class="kpi"><span>{{ _('Longest streak') }}</span><b class="mono">{{ max_streak }}</b><small>{{ _('consecutive fiscal years') }}</small></div>
+</div>
+
+<section class="panel">
+  <div class="hub-controls" role="group" aria-label="{{ _('Filter dividends') }}">
+    <label>{{ _('Search') }} <input id="div-q" type="search" placeholder="{{ _('Ticker or company') }}" autocomplete="off"></label>
+    <div class="filters" role="group" aria-label="{{ _('Stage') }}">
+      <button type="button" data-div-status="all" aria-pressed="true">{{ _('All') }}</button>
+      <button type="button" data-div-status="upcoming" aria-pressed="false">{{ _('Upcoming') }}</button>
+      <button type="button" data-div-status="resolved" aria-pressed="false">{{ _('Approved') }}</button>
+      <button type="button" data-div-status="proposed" aria-pressed="false">{{ _('Proposed') }}</button>
+    </div>
+    <label>{{ _('Min yield (%)') }} <input id="div-min-yield" type="number" min="0" max="100" step="0.5" value=""></label>
+    <label>{{ _('Min streak (yrs)') }} <input id="div-min-streak" type="number" min="0" max="50" step="1" value=""></label>
+    <span class="muted small" id="div-count">{{ hub|length }}</span>
+  </div>
+  <div class="scroll"><table class="div-hub-table" id="div-table">
+    <thead>
+      <tr>
+        <th aria-sort="none"><button type="button" class="sort-btn" data-sort-col="0" data-sort-type="str">{{ _('Stock') }}</button></th>
+        <th aria-sort="none"><button type="button" class="sort-btn" data-sort-col="1" data-sort-type="str">{{ _('Stage') }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="2" data-sort-type="num">{{ _('Per share') }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="3" data-sort-type="num">{{ term('dy', _('Yield')) }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="4" data-sort-type="str">{{ term('ex_date', _('Ex-date')) }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="5" data-sort-type="str">{{ _('Paid') }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="6" data-sort-type="num">{{ _('Streak') }}</button></th>
+        <th class="r" aria-sort="none"><button type="button" class="sort-btn" data-sort-col="7" data-sort-type="num">{{ _('Drop ratio') }}</button></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for d in hub %}
+      <tr data-q="{{ (d.stock.ticker ~ ' ' ~ d.stock.name)|lower }}" data-upcoming="{{ '1' if d.upcoming else '0' }}" data-stage="{{ d.stage }}" data-yield="{{ (d['yield'] * 100)|round(4) if d['yield'] is not none else '' }}" data-streak="{{ d.streak or 0 }}">
+        <td data-val="{{ d.stock.ticker }}">{{ sym(d.stock) }} <small class="muted">{{ d.stock.name|company }}</small></td>
+        <td data-val="{{ d.stage }}">{{ stage_badge(d.stage) }}</td>
+        <td class="r mono" data-val="{{ d.dps if d.dps is not none else '' }}">{% if d.dps is not none %}{{ d.dps|decimal(2) }}{% if d.currency and d.currency != 'PLN' %} {{ d.currency }}{% endif %}{% else %}—{% endif %}</td>
+        <td class="r mono" data-val="{{ d['yield'] if d['yield'] is not none else '' }}">{{ d['yield']|share if d['yield'] is not none else '—' }}</td>
+        <td class="r mono" data-val="{{ d.ex_date or '' }}">{{ d.ex_date or '—' }}</td>
+        <td class="r mono" data-val="{{ d.pay_date or '' }}">{{ d.pay_date or '—' }}</td>
+        <td class="r mono" data-val="{{ d.streak or 0 }}">{% if d.streak %}{{ d.streak }}{% if d.years_paid and d.years_paid > d.streak %} <small class="muted">({{ d.years_paid }})</small>{% endif %}{% else %}—{% endif %}</td>
+        <td class="r mono" data-val="{{ d.median_drop if d.median_drop is not none else '' }}">{% if d.median_drop is not none %}{{ d.median_drop|share }}{% if d.checked_n %} <small class="muted">({{ d.agreed_n }}/{{ d.checked_n }})</small>{% endif %}{% else %}—{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="muted small scroll-hint">{{ _('Scroll sideways for all columns.') }}</p>
+  <p class="muted small">{{ _('dividends_hub_note') }} <a href="calendar.html">{{ _('Calendar') }} →</a> · <a href="how.html#calendar">{{ _('How it’s read') }}</a></p>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  var table = document.getElementById('div-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+  var qEl = document.getElementById('div-q');
+  var yEl = document.getElementById('div-min-yield');
+  var sEl = document.getElementById('div-min-streak');
+  var cEl = document.getElementById('div-count');
+  var statusBtns = document.querySelectorAll('[data-div-status]');
+  var status = 'all';
+
+  function apply() {
+    var q = (qEl && qEl.value || '').trim().toLowerCase();
+    var minY = yEl && yEl.value !== '' ? parseFloat(yEl.value) : null;
+    var minS = sEl && sEl.value !== '' ? parseInt(sEl.value, 10) : null;
+    var shown = 0;
+    rows.forEach(function (tr) {
+      var ok = true;
+      if (q && tr.getAttribute('data-q').indexOf(q) === -1) ok = false;
+      if (status === 'upcoming' && tr.getAttribute('data-upcoming') !== '1') ok = false;
+      if ((status === 'resolved' || status === 'proposed') && tr.getAttribute('data-stage') !== status) ok = false;
+      if (minY !== null && !isNaN(minY)) {
+        var yv = parseFloat(tr.getAttribute('data-yield'));
+        if (isNaN(yv) || yv < minY) ok = false;
+      }
+      if (minS !== null && !isNaN(minS)) {
+        var sv = parseInt(tr.getAttribute('data-streak'), 10) || 0;
+        if (sv < minS) ok = false;
+      }
+      tr.hidden = !ok;
+      if (ok) shown++;
+    });
+    if (cEl) cEl.textContent = String(shown);
+  }
+
+  statusBtns.forEach(function (b) {
+    b.addEventListener('click', function () {
+      status = b.getAttribute('data-div-status');
+      statusBtns.forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      apply();
+    });
+  });
+  [qEl, yEl, sEl].forEach(function (el) { if (el) el.addEventListener('input', apply); });
+
+  var sortCol = -1, sortDir = 1;
+  table.querySelectorAll('th button[data-sort-col]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var col = parseInt(btn.getAttribute('data-sort-col'), 10);
+      var typ = btn.getAttribute('data-sort-type');
+      sortDir = (sortCol === col) ? -sortDir : (typ === 'num' ? -1 : 1);
+      sortCol = col;
+      table.querySelectorAll('th').forEach(function (th) { th.setAttribute('aria-sort', 'none'); });
+      btn.parentNode.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
+      rows.sort(function (a, b) {
+        var av = a.children[col].getAttribute('data-val') || '';
+        var bv = b.children[col].getAttribute('data-val') || '';
+        if (av === '' && bv === '') return 0;
+        if (av === '') return 1;
+        if (bv === '') return -1;
+        if (typ === 'num') return (parseFloat(av) - parseFloat(bv)) * sortDir;
+        return av.localeCompare(bv) * sortDir;
+      });
+      rows.forEach(function (tr) { tbody.appendChild(tr); });
+    });
+  });
+})();
+</script>
+{% endblock %}

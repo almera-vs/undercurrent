@@ -62,8 +62,12 @@
   {{ item('adx', 'ADX and relative turnover', ['g_adx']) }}
   {{ item('sigma', 'Expected volatility (σ)', ['g_sigma', 'band_title']) }}
   {{ item('beta', 'Beta to WIG', ['g_beta']) }}
+  {{ item('beta-tbsp', 'Beta to TBSP', ['g_beta_tbsp']) }}
   {{ item('var', 'Value at risk and expected shortfall', ['g_var', 'risk_note']) }}
   {{ item('valuation', 'Valuation yields', ['g_valuation', 'val_note']) }}
+  {{ item('financials', 'Financial history and TTM', ['g_financials']) }}
+  {{ item('peers', 'Sector peers', ['g_peers']) }}
+  {{ item('insider-history', 'Insider activity and cluster buys', ['g_insider_history']) }}
   {{ item('dcf', 'Reverse DCF', ['g_dcf', 'dcf_note']) }}
   {{ item('fscore', 'Piotroski F-score', ['g_fscore']) }}
   {{ item('altman', 'Altman Z', ['g_altman']) }}
@@ -79,6 +83,7 @@
   {{ item('notices', 'Threshold notices', ['g_notices']) }}
   {{ item('lists', 'General-meeting lists', ['g_lists']) }}
   {{ item('holder-match', 'Matching holders', ['g_holder_match']) }}
+  {{ item('free-float', 'Implied free float', ['g_free_float']) }}
 </section>
 
 <section class="panel how" id="pick">

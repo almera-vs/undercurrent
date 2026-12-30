@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block title %}{{ _('Insiders · Undercurrent') }}{% endblock %}
+{% block meta_desc %}{{ _('meta_insiders') }}{% endblock %}
+{% macro sym(st) %}<a href="stock/{{ st.slug }}.html" class="sym-link">{{ icon(st.isin, st.ticker, assets) }}<span class="tick-sym">{{ st.ticker }}</span></a>{% endmacro %}
+{% block main %}
+{% set h = ctx.insiders_hub %}
+<section class="hero">
+  <div>
+    <p class="eyebrow">{{ _('Art. 19 MAR') }} · GPW + NewConnect</p>
+    <h1>{{ _('Insiders') }}</h1>
+  </div>
+  <p class="lede">{{ _('insiders_hub_lede') }}</p>
+</section>
+{% if not h %}
+<section class="panel"><p class="muted">{{ _('The insider hub has not been built yet tonight.') }}</p></section>
+{% else %}
+{% set sm = h.summary %}
+<div class="kpis">
+  <div class="kpi"><span>{{ _('30d buys / sells') }}</span><b class="mono"><span class="up">{{ sm.buys_30d }}</span> / <span class="down">{{ sm.sells_30d }}</span></b><small class="mono">{{ sm.buy_pln_30d|short_pln }} / {{ sm.sell_pln_30d|short_pln }} PLN</small></div>
+  <div class="kpi"><span>{{ _('90d buys / sells') }}</span><b class="mono"><span class="up">{{ sm.buys_90d }}</span> / <span class="down">{{ sm.sells_90d }}</span></b><small class="mono">{{ sm.buy_pln_90d|short_pln }} / {{ sm.sell_pln_90d|short_pln }} PLN</small></div>
+  <div class="kpi"><span>{{ term('cluster_buy', _('Clustered buys (30d)')) }}</span><b class="mono">{{ sm.cluster_count }}</b><small>{{ _('stocks with 2+ distinct buyers') }}</small></div>
+</div>
+
+{% if h.clusters %}
+<section class="panel">
+  <div class="card-head"><h2>{{ term('cluster_buy', _('Clustered insider buys (30d)')) }}</h2><span class="muted small">{{ _('2+ distinct insiders buying within {d} days', d=h.cluster_days) }}</span></div>
+  <ul class="cluster-grid">
+    {% for c in h.clusters %}
+    <li class="cluster-card">
+      <div class="card-head">
+        {{ sym(c.stock) }}
+        <span class="badge badge-cluster">{{ _('{n} buyers', n=c.distinct_buyers) }}</span>
+      </div>
+      <p class="mono"><b class="up">{{ c.buy_pln|short_pln }} PLN</b> <small class="muted">· {{ _('{n} buys', n=c.buys) }} · {{ c.last_date|dm }}</small></p>
+      {% if c.buyers %}<p class="muted small">{{ c.buyers|join(', ') }}</p>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+<div class="split halves">
+  <section class="panel">
+    <div class="card-head"><h2>{{ _('Top buys (90d)') }}</h2><span class="muted small">PLN</span></div>
+    {% if h.top_buys %}
+    <div class="scroll"><table>
+      <thead><tr><th>{{ _('Stock') }}</th><th class="r">{{ _('Buyers') }}</th><th class="r">{{ _('Buys') }}</th><th class="r">{{ _('Value (PLN)') }}</th></tr></thead>
+      <tbody>
+      {% for r in h.top_buys %}
+      <tr>
+        <td>{{ sym(r.stock) }}{% if r.is_cluster %} <span class="badge badge-cluster">{{ _('cluster') }}</span>{% endif %}</td>
+        <td class="r mono">{{ r.distinct_buyers }}</td>
+        <td class="r mono">{{ r.buys }}</td>
+        <td class="r mono up">{{ r.buy_pln|short_pln }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<p class="muted">{{ _('No PLN insider buys in the last 90 days.') }}</p>{% endif %}
+  </section>
+  <section class="panel">
+    <div class="card-head"><h2>{{ _('Top sells (90d)') }}</h2><span class="muted small">PLN</span></div>
+    {% if h.top_sells %}
+    <div class="scroll"><table>
+      <thead><tr><th>{{ _('Stock') }}</th><th class="r">{{ _('Sellers') }}</th><th class="r">{{ _('Sells') }}</th><th class="r">{{ _('Value (PLN)') }}</th></tr></thead>
+      <tbody>
+      {% for r in h.top_sells %}
+      <tr>
+        <td>{{ sym(r.stock) }}</td>
+        <td class="r mono">{{ r.distinct_sellers }}</td>
+        <td class="r mono">{{ r.sells }}</td>
+        <td class="r mono down">{{ r.sell_pln|short_pln }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<p class="muted">{{ _('No PLN insider sells in the last 90 days.') }}</p>{% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <div class="card-head"><h2>{{ _('Recent insider trades') }}</h2><span class="muted small">{{ _('last {d} days', d=h.window_days) }}</span></div>
+  <div class="hub-controls" role="group" aria-label="{{ _('Filter insider trades') }}">
+    <label>{{ _('Search') }} <input id="ins-q" type="search" placeholder="{{ _('Ticker, company or person') }}" autocomplete="off"></label>
+    <div class="filters" role="group" aria-label="{{ _('Side') }}">
+      <button type="button" data-ins-filter="all" aria-pressed="true">{{ _('All') }}</button>
+      <button type="button" data-ins-filter="buy" aria-pressed="false">{{ _('Buys') }}</button>
+      <button type="button" data-ins-filter="sell" aria-pressed="false">{{ _('Sells') }}</button>
+      <button type="button" data-ins-filter="cluster" aria-pressed="false">{{ _('Clusters only') }}</button>
+    </div>
+    <span class="muted small" id="ins-count">{{ h.recent|length }}</span>
+  </div>
+  {% if h.recent %}
+  <div class="scroll"><table class="insider-table" id="ins-table">
+    <thead>
+      <tr>
+        <th>{{ _('Date') }}</th>
+        <th>{{ _('Stock') }}</th>
+        <th>{{ _('Person') }}</th>
+        <th>{{ _('Side') }}</th>
+        <th class="r">{{ _('Volume') }}</th>
+        <th class="r">{{ _('Price') }}</th>
+        <th class="r">{{ _('Value') }}</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for x in h.recent %}
+      {% set x_ccy = (x.currency or 'PLN')|upper %}
+      <tr data-q="{{ (x.stock.ticker ~ ' ' ~ x.stock.name ~ ' ' ~ (x.person or ''))|lower }}" data-side="{{ x.side or '' }}" data-cluster="{{ '1' if x.is_cluster else '0' }}">
+        <td class="mono">{{ x.date }}</td>
+        <td>{{ sym(x.stock) }}{% if x.is_cluster %} <span class="badge badge-cluster">{{ _('cluster') }}</span>{% endif %}</td>
+        <td>{{ x.person or '—' }}{% if x.role %} <small class="muted">({{ x.role|role }})</small>{% endif %}</td>
+        <td class="{{ 'up' if x.side == 'buy' else ('down' if x.side == 'sell' else '') }}">{{ x.side|side }}</td>
+        <td class="r mono">{{ x.volume|num }}</td>
+        <td class="r mono">{{ x.price|num }}{{ ' ' ~ x_ccy if x.price else '' }}</td>
+        <td class="r mono">{{ x.value|short_pln }}{{ ' ' ~ x_ccy if x.value else '' }}</td>
+        <td class="small">{% if x.slug %}<a href="event/{{ x.slug }}.html">{{ _('event') }}</a>{% elif x.source_url %}<a class="ext" href="{{ x.source_url }}" rel="noopener" lang="pl">{{ _('report') }} ↗</a>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="muted small scroll-hint">{{ _('Scroll sideways for all columns.') }}</p>
+  {% else %}<p class="muted">{{ _('No insider filings in the last {d} days.', d=h.window_days) }}</p>{% endif %}
+  <p class="muted small">{{ _('insiders_hub_note') }} <a href="how.html#insider-history">{{ _('How it’s read') }}</a></p>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  var table = document.getElementById('ins-table');
+  if (!table) return;
+  var rows = Array.prototype.slice.call(table.querySelectorAll('tbody tr'));
+  var qEl = document.getElementById('ins-q');
+  var cEl = document.getElementById('ins-count');
+  var btns = document.querySelectorAll('[data-ins-filter]');
+  var mode = 'all';
+
+  function apply() {
+    var q = (qEl && qEl.value || '').trim().toLowerCase();
+    var shown = 0;
+    rows.forEach(function (tr) {
+      var ok = true;
+      if (q && tr.getAttribute('data-q').indexOf(q) === -1) ok = false;
+      if (mode === 'buy' && tr.getAttribute('data-side') !== 'buy') ok = false;
+      if (mode === 'sell' && tr.getAttribute('data-side') !== 'sell') ok = false;
+      if (mode === 'cluster' && tr.getAttribute('data-cluster') !== '1') ok = false;
+      tr.hidden = !ok;
+      if (ok) shown++;
+    });
+    if (cEl) cEl.textContent = String(shown);
+  }
+
+  btns.forEach(function (b) {
+    b.addEventListener('click', function () {
+      mode = b.getAttribute('data-ins-filter');
+      btns.forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+      apply();
+    });
+  });
+  if (qEl) qEl.addEventListener('input', apply);
+})();
+</script>
+{% endblock %}

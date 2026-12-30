@@ -27,7 +27,7 @@
   <p class="muted small tier-note">{{ _('movers_lede') }}</p>
   <ol class="mover-list">
     {% for m in ctx.movers %}
-    <li class="mover">
+    <li class="mover" data-mover-isin="{{ m.isin }}">
       <details{% if loop.index <= 3 %} open{% endif %}>
         <summary class="mover-head">
           {% if m.stock_slug %}<a href="stock/{{ m.stock_slug }}.html" class="sym-link">{{ icon(m.isin, m.ticker, assets) }}<span class="tick-sym">{{ m.ticker }}</span></a>{% else %}{{ icon(m.isin, m.ticker, assets) }}<span class="tick-sym">{{ m.ticker }}</span>{% endif %}
@@ -65,10 +65,25 @@
     <button type="button" data-filter="{{ f }}" aria-pressed="{{ 'true' if f == 'all' else 'false' }}">{{ _(name) }} <span class="mono">{{ cnt }}</span></button>
     {% endfor %}
   </div>
+  <div class="hub-controls" role="group" aria-label="{{ _('Filter reports') }}">
+    <label class="grow">{{ _('Search') }}
+      <input type="search" id="rep-q" autocomplete="off" placeholder="{{ _('Ticker, company or title') }}">
+    </label>
+    <label>{{ _('Market') }}
+      <select id="rep-market">
+        <option value="all">{{ _('Both') }}</option>
+        <option value="GPW">GPW</option>
+        <option value="NC">NewConnect</option>
+      </select>
+    </label>
+    <button type="button" class="btn btn-ghost" id="rep-big" aria-pressed="false">{{ _('Big moves (±2σ)') }}</button>
+    <button type="button" class="btn btn-ghost watch-filter-btn" id="rep-watch" aria-pressed="false">★ {{ _('Watchlist') }} <span class="mono">(<span data-watch-count>0</span>)</span></button>
+  </div>
   <ol class="stream-list">
     {% for r in ctx.feed %}
     {% set c = r.company %}
-    <li data-type="{{ r.filter }}">
+    {% set is_big = (r.move and r.move.day0 == ctx.day and (r.move.z|abs) >= 2) %}
+    <li data-type="{{ r.filter }}" data-isin="{{ r.isin or '' }}" data-market="{{ r.market or '' }}" data-big="{{ '1' if is_big else '0' }}" data-q="{{ ((r.ticker or '') ~ ' ' ~ (r.issuer_name or '') ~ ' ' ~ (r|fact))|lower }}">
       <time class="mono muted">{{ r.pub_time }}{% if r.pub_day %}<small>{{ r.pub_day }}</small>{% endif %}</time>
       <div class="s-main">
         <div class="s-head">
@@ -90,21 +105,27 @@
   <p class="muted small feed-note">{{ _('{n} reports in this digest', n=ctx.counts.reports) }} · <a href="pipeline.html">{{ ctx.health_bits|health }}</a></p>
 </section>
 <script>
-/* Filter by type and show the list a page at a time. Without JS every report is listed. */
+/* Filter by type, search, market, big moves and watchlist; paginate. Without JS every report is listed. */
 (function () {
   var PAGE = 30;
   var items = Array.prototype.slice.call(document.querySelectorAll('.stream-list li[data-type]'));
+  var movers = Array.prototype.slice.call(document.querySelectorAll('.mover-list li[data-mover-isin]'));
   var buttons = document.querySelectorAll('.filters button');
   var pager = document.querySelector('.pager');
   var list = document.querySelector('.stream-list');
+  var qIn = document.getElementById('rep-q');
+  var mktSel = document.getElementById('rep-market');
+  var bigBtn = document.getElementById('rep-big');
+  var watchBtn = document.getElementById('rep-watch');
   var L = {{ {'prev': _('Previous'), 'next': _('Next'), 'page': _('Page {p} of {n}'), 'range': _('{a}–{b} of {n}')}|tojson }};
-  var st = { type: 'all', page: 1 };
+  var st = { type: 'all', page: 1, q: '', market: 'all', big: false, watch: false };
   function readHash() {
-    st = { type: 'all', page: 1 };
+    st.type = 'all'; st.page = 1; st.watch = false;
     (location.hash.slice(1) || '').split('&').forEach(function (kv) {
       var x = kv.split('=');
       if (x[0] === 'type' && x[1]) st.type = decodeURIComponent(x[1]);
       if (x[0] === 'page' && x[1]) st.page = Math.max(1, parseInt(x[1], 10) || 1);
+      if (x[0] === 'watch' && x[1] === '1') st.watch = true;
     });
   }
   readHash();
@@ -122,13 +143,32 @@
   }
 
   function render(scroll) {
-    var shown = items.filter(function (li) { return st.type === 'all' || li.dataset.type === st.type; });
+    var wl = window.UCWatchlist;
+    var q = st.q.trim().toLowerCase();
+    var shown = items.filter(function (li) {
+      return (st.type === 'all' || li.dataset.type === st.type)
+        && (st.market === 'all' || li.dataset.market === st.market)
+        && (!st.big || li.dataset.big === '1')
+        && (!q || (li.dataset.q || '').indexOf(q) !== -1)
+        && (!st.watch || (wl && wl.has(li.dataset.isin)));
+    });
+    movers.forEach(function (m) {
+      m.hidden = st.watch && !(wl && wl.has(m.dataset.moverIsin));
+    });
     var n = Math.max(1, Math.ceil(shown.length / PAGE));
     st.page = Math.min(st.page, n);
     var a = (st.page - 1) * PAGE, b = Math.min(shown.length, a + PAGE);
     items.forEach(function (li) { li.hidden = true; });
     shown.slice(a, b).forEach(function (li) { li.hidden = false; });
     buttons.forEach(function (x) { x.setAttribute('aria-pressed', String(x.dataset.filter === st.type)); });
+    if (bigBtn) {
+      bigBtn.setAttribute('aria-pressed', String(st.big));
+      bigBtn.classList.toggle('is-active', st.big);
+    }
+    if (watchBtn) {
+      watchBtn.setAttribute('aria-pressed', String(st.watch));
+      watchBtn.classList.toggle('is-active', st.watch);
+    }
     pager.hidden = n <= 1;
     if (n > 1) {
       var html = '<button type="button" data-page="' + (st.page - 1) + '"' + (st.page === 1 ? ' disabled' : '') +
@@ -143,7 +183,11 @@
         L.range.replace('{a}', a + 1).replace('{b}', b).replace('{n}', shown.length) + '</span>';
       pager.innerHTML = html;
     }
-    var hash = (st.type !== 'all' ? 'type=' + st.type : '') + (st.page > 1 ? (st.type !== 'all' ? '&' : '') + 'page=' + st.page : '');
+    var parts = [];
+    if (st.type !== 'all') parts.push('type=' + encodeURIComponent(st.type));
+    if (st.watch) parts.push('watch=1');
+    if (st.page > 1) parts.push('page=' + st.page);
+    var hash = parts.join('&');
     history.replaceState(null, '', hash ? '#' + hash : location.pathname + location.search);
     if (scroll) list.scrollIntoView({ block: 'start', behavior: 'smooth' });
   }
@@ -151,6 +195,11 @@
   buttons.forEach(function (b) {
     b.addEventListener('click', function () { st.type = b.dataset.filter; st.page = 1; render(false); });
   });
+  if (qIn) qIn.addEventListener('input', function () { st.q = qIn.value; st.page = 1; render(false); });
+  if (mktSel) mktSel.addEventListener('change', function () { st.market = mktSel.value; st.page = 1; render(false); });
+  if (bigBtn) bigBtn.addEventListener('click', function () { st.big = !st.big; st.page = 1; render(false); });
+  if (watchBtn) watchBtn.addEventListener('click', function () { st.watch = !st.watch; st.page = 1; render(false); });
+  window.addEventListener('uc-watchlist-change', function () { if (st.watch) render(false); });
   pager.addEventListener('click', function (e) {
     var b = e.target.closest('button[data-page]');
     if (!b || b.disabled) return;

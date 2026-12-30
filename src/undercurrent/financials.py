@@ -16,7 +16,7 @@ operating profit and net profit.
 from __future__ import annotations
 
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,12 @@ _QUARTERLY_KEYS = (
     "net_profit",
     "operating_cash_flow",
     "equity",
+)
+_TTM_FLOW_KEYS = (
+    "revenue",
+    "operating_profit",
+    "net_profit",
+    "operating_cash_flow",
 )
 _SPARK_KEYS = ("revenue", "operating_profit", "net_profit")
 
@@ -101,7 +107,12 @@ def _load_annual_facts(data_dir: Path, work_dir: Path, as_of: datetime) -> pl.Da
     return esef.fundamentals_as_of(data_dir, as_of)
 
 
-def _annual_row(period_end: date, lines: dict[str, float | None]) -> dict[str, Any] | None:
+def _annual_row(
+    period_end: date,
+    lines: dict[str, float | None],
+    *,
+    nonstandard_period: bool = False,
+) -> dict[str, Any] | None:
     fcf = _finite(valuation.free_cash_flow(lines))
     row: dict[str, Any] = {
         "year": period_end.year,
@@ -116,6 +127,7 @@ def _annual_row(period_end: date, lines: dict[str, float | None]) -> dict[str, A
         "eps": _pick(lines, "eps_basic"),
         "rev_yoy": None,
         "net_yoy": None,
+        "nonstandard_period": nonstandard_period,
     }
     if all(row[k] is None for k in _ANNUAL_KEYS):
         return None
@@ -139,7 +151,11 @@ def _collect_annual(facts: pl.DataFrame) -> dict[str, dict[str, dict[int, dict[s
         isin = str(isin_raw)
         cur = str(stmt["currency"])
         fy_end: date = stmt["fiscal_year_end"]
-        row = _annual_row(fy_end, stmt["cur"])
+        row = _annual_row(
+            fy_end,
+            stmt["cur"],
+            nonstandard_period=bool(stmt.get("nonstandard_period", False)),
+        )
         if row is not None:
             by_year = direct.setdefault(isin, {}).setdefault(cur, {})
             existing = by_year.get(fy_end.year)
@@ -233,6 +249,7 @@ def _collect_interim(facts: pl.DataFrame) -> dict[str, dict[str, list[dict[str, 
     for (isin, cur, period_end), by_filing in grouped.items():
         chosen = _pick_interim_filing(by_filing, period_end, cur)
         vals: dict[str, float | None] = {}
+        flow_starts: set[date] = set()
         period_kind = "quarter"
         for f in chosen:
             if f.get("period_kind") in ("quarter", "half"):
@@ -242,8 +259,20 @@ def _collect_interim(facts: pl.DataFrame) -> dict[str, dict[str, list[dict[str, 
             concept = str(f["concept"])
             if concept not in vals:
                 vals[concept] = _finite(f["value"])
+                ps = f.get("period_start")
+                if isinstance(ps, date) and concept in (
+                    "revenue",
+                    "revenue_contracts",
+                    "operating_profit",
+                    "net_profit_parent",
+                    "net_profit",
+                    "operating_cash_flow",
+                ):
+                    flow_starts.add(ps)
+        period_start = next(iter(flow_starts)) if len(flow_starts) == 1 else None
         row: dict[str, Any] = {
             "label": _interim_label(period_kind, period_end),
+            "period_start": period_start,
             "period_end": period_end,
             "period_kind": period_kind,
             "revenue": _pick(vals, "revenue", "revenue_contracts"),
@@ -278,6 +307,115 @@ def _select_currency(
     return min(counts, key=lambda c: (-counts[c], c))
 
 
+def _compute_ttm(
+    years_map: dict[int, dict[str, Any]],
+    interim_rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Compute Trailing Twelve Months when mathematically valid, else ``None``.
+
+    Method A (``ytd_diff``, preferred): ``Annual + Latest_YTD - Prior_YTD`` for flow metrics
+    when a standard annual report exists alongside a newer cumulative YTD interim starting at
+    the next fiscal year and its matching prior-year YTD interim (±10 days).
+
+    Method B (``4q_sum``, fallback): sum of 4 consecutive non-overlapping standalone quarterly
+    filings (75–105 days each, 350–380 days total span).
+
+    Balance-sheet ``equity`` is always taken as a point-in-time figure from the newest interim
+    and is never summed.
+    """
+    # Method A: cumulative YTD difference anchored to the latest standard annual report
+    if years_map:
+        latest_ann = max(years_map.values(), key=lambda r: r["period_end"])
+        if not latest_ann.get("nonstandard_period", False):
+            ann_end: date = latest_ann["period_end"]
+            next_fy_start = ann_end + timedelta(days=1)
+            for cur_ytd in interim_rows:
+                cur_start = cur_ytd.get("period_start")
+                cur_end: date = cur_ytd["period_end"]
+                if (
+                    cur_ytd.get("period_kind") not in ("quarter", "half")
+                    or cur_end <= ann_end
+                    or not isinstance(cur_start, date)
+                ):
+                    continue
+                if abs((cur_start - next_fy_start).days) > 3:
+                    continue
+                dur = (cur_end - cur_start).days
+                if not (80 <= dur <= 280):
+                    continue
+                prev_ytd: dict[str, Any] | None = None
+                for cand in interim_rows:
+                    cand_start = cand.get("period_start")
+                    cand_end: date = cand["period_end"]
+                    if not isinstance(cand_start, date) or cand_end > ann_end:
+                        continue
+                    cand_dur = (cand_end - cand_start).days
+                    if abs((cur_end - cand_end).days - 365) <= 10 and abs(dur - cand_dur) <= 10:
+                        prev_ytd = cand
+                        break
+                if prev_ytd is None:
+                    continue
+                flows: dict[str, float | None] = {}
+                for k in _TTM_FLOW_KEYS:
+                    a_val = _finite(latest_ann.get(k))
+                    c_val = _finite(cur_ytd.get(k))
+                    p_val = _finite(prev_ytd.get(k))
+                    flows[k] = (
+                        a_val + c_val - p_val
+                        if a_val is not None and c_val is not None and p_val is not None
+                        else None
+                    )
+                if any(v is not None for v in flows.values()):
+                    return {
+                        "label": f"TTM ({cur_ytd['label']})",
+                        "as_of": cur_end,
+                        "method": "ytd_diff",
+                        **flows,
+                        "equity": _finite(cur_ytd.get("equity")),
+                    }
+
+    # Method B: 4 consecutive non-overlapping standalone quarters newer than latest annual FY
+    latest_ann_end: date | None = (
+        max(r["period_end"] for r in years_map.values()) if years_map else None
+    )
+    standalone: list[dict[str, Any]] = []
+    for row in interim_rows:
+        ps = row.get("period_start")
+        pe: date = row["period_end"]
+        if not isinstance(ps, date):
+            continue
+        if 75 <= (pe - ps).days <= 105:
+            standalone.append(row)
+    standalone.sort(key=lambda r: r["period_end"], reverse=True)
+    for i in range(len(standalone) - 3):
+        win = standalone[i : i + 4]
+        if latest_ann_end is not None and win[0]["period_end"] <= latest_ann_end:
+            continue
+        contiguous = all(
+            1 <= (win[j]["period_start"] - win[j + 1]["period_end"]).days <= 5 for j in range(3)
+        )
+        if not contiguous:
+            continue
+        total_span = (win[0]["period_end"] - win[3]["period_start"]).days
+        if not (350 <= total_span <= 380):
+            continue
+        flows = {}
+        for k in _TTM_FLOW_KEYS:
+            vals = [_finite(q.get(k)) for q in win]
+            flows[k] = (
+                sum(v for v in vals if v is not None) if all(v is not None for v in vals) else None
+            )
+        if any(v is not None for v in flows.values()):
+            return {
+                "label": f"TTM ({win[0]['label']})",
+                "as_of": win[0]["period_end"],
+                "method": "4q_sum",
+                **flows,
+                "equity": _finite(win[0].get("equity")),
+            }
+    return None
+
+
 def by_isin(data_dir: Path, work_dir: Path, day: date) -> dict[str, dict[str, Any]]:
     """Build multi-year annual and interim financial histories per ISIN as of ``day``.
 
@@ -309,7 +447,8 @@ def by_isin(data_dir: Path, work_dir: Path, day: date) -> dict[str, dict[str, An
             base["net_yoy"] = _yoy(base["net_profit"], prior["net_profit"] if prior else None)
             annual_rows.append(base)
 
-        quarterly_rows = int_by_ccy.get(currency, [])[:MAX_QUARTERLY_REPORTS]
+        all_interim = int_by_ccy.get(currency, [])
+        quarterly_rows = all_interim[:MAX_QUARTERLY_REPORTS]
         if not annual_rows and not quarterly_rows:
             continue
 
@@ -324,6 +463,7 @@ def by_isin(data_dir: Path, work_dir: Path, day: date) -> dict[str, dict[str, An
             "currency": currency,
             "annual": annual_rows,
             "quarterly": quarterly_rows,
+            "ttm": _compute_ttm(years_map, all_interim),
             "sparks": sparks,
         }
     return result

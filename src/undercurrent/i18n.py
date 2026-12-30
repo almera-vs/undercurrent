@@ -1519,6 +1519,195 @@ PL: dict[str, str] = {
         "Status wieczornego procesu przetwarzania danych, terminowość publikacji, liczba "
         "pobranych raportów ESPI/EBI i dziennik przebiegów Undercurrent."
     ),
+    # Wave 3: hubs, multi-index chart, indicator params, TTM, free float, news, pick diff/ablation
+    "Insiders": "Insiderzy",
+    "Dividends · Undercurrent": "Dywidendy · Undercurrent",
+    "Insiders · Undercurrent": "Insiderzy · Undercurrent",
+    "Art. 19 MAR": "Art. 19 MAR",
+    "meta_dividends": (
+        "Historia dywidend, stopy dywidendy, serie wypłat, nadchodzące dni bez dywidendy "
+        "i współczynnik spadku kursu na GPW i NewConnect."
+    ),
+    "meta_insiders": (
+        "Transakcje insiderów (art. 19 MAR) na GPW i NewConnect: zakupy grupowe, "
+        "największe zakupy i sprzedaże z ostatnich 90 dni oraz najnowsze zgłoszenia."
+    ),
+    "dividends_hub_lede": (
+        "Spółki GPW i NewConnect z historią lub zapowiedzią dywidendy: stopa, seria kolejnych "
+        "lat wypłat, status uchwały i zachowanie kursu w dniu bez dywidendy."
+    ),
+    "dividends_hub_note": (
+        "Stopa dywidendy dotyczy wyłącznie wypłat w PLN wobec ostatniego kursu. "
+        "Współczynnik spadku to mediana dla dywidend potwierdzonych przez giełdę; "
+        "w nawiasie liczba zgodnych do wszystkich sprawdzonych."
+    ),
+    "insiders_hub_lede": (
+        "Transakcje osób pełniących obowiązki zarządcze (art. 19 MAR) na GPW i NewConnect: "
+        "zakupy grupowe z ostatnich 30 dni, liderzy zakupów i sprzedaży oraz najnowsze raporty."
+    ),
+    "insiders_hub_note": (
+        "Sumy wartości w PLN obejmują wyłącznie transakcje nominowane w PLN (waluty obce "
+        "nie są przeliczane). Zakup grupowy oznacza co najmniej 2 różne osoby kupujące "
+        "w ciągu 30 dni."
+    ),
+    "No dividend history in the data yet.": "Brak jeszcze historii dywidend w danych.",
+    "The insider hub has not been built yet tonight.": (
+        "Zestawienie insiderów nie zostało jeszcze dziś zbudowane."
+    ),
+    "Upcoming ex-dates": "Nadchodzące dni bez prawa",
+    "{n} dividend payers on record": "spółki dywidendowe w rejestrze: {n}",
+    "Highest yield": "Najwyższa stopa",
+    "at latest close (PLN)": "przy ostatnim kursie (PLN)",
+    "Longest streak": "Najdłuższa seria",
+    "consecutive fiscal years": "kolejne lata obrotowe",
+    "Filter dividends": "Filtruj dywidendy",
+    "Upcoming": "Nadchodzące",
+    "Approved": "Uchwalone",
+    "Proposed": "Rekomendowane",
+    "paid": "wypłacona",
+    "Min yield (%)": "Min. stopa (%)",
+    "Min streak (yrs)": "Min. seria (lata)",
+    "Streak": "Seria",
+    "Drop ratio": "Spadek kursu",
+    "30d buys / sells": "Zakupy / sprzedaże (30 dni)",
+    "90d buys / sells": "Zakupy / sprzedaże (90 dni)",
+    "Clustered buys (30d)": "Zakupy grupowe (30 dni)",
+    "Clustered insider buys (30d)": "Grupowe zakupy insiderów (30 dni)",
+    "stocks with 2+ distinct buyers": "spółki z min. 2 różnymi kupującymi",
+    "2+ distinct insiders buying within {d} days": (
+        "min. 2 różnych insiderów kupujących w ciągu {d} dni"
+    ),
+    "{n} buyers": "kupujących: {n}",
+    "{n} buys": "zakupów: {n}",
+    "Top buys (90d)": "Największe zakupy (90 dni)",
+    "Top sells (90d)": "Największe sprzedaże (90 dni)",
+    "Buyers": "Kupujący",
+    "Sellers": "Sprzedający",
+    "Value (PLN)": "Wartość (PLN)",
+    "cluster": "grupowy",
+    "No PLN insider buys in the last 90 days.": (
+        "Brak zakupów insiderów w PLN w ostatnich 90 dniach."
+    ),
+    "No PLN insider sells in the last 90 days.": (
+        "Brak sprzedaży insiderów w PLN w ostatnich 90 dniach."
+    ),
+    "Recent insider trades": "Ostatnie transakcje insiderów",
+    "last {d} days": "ostatnie {d} dni",
+    "Filter insider trades": "Filtruj transakcje insiderów",
+    "Ticker, company or person": "Ticker, spółka lub osoba",
+    "Clusters only": "Tylko grupowe",
+    "No insider filings in the last {d} days.": ("Brak zgłoszeń insiderów w ostatnich {d} dniach."),
+    "Show WIG-{s} on the main chart": "Pokaż WIG-{s} na głównym wykresie",
+    "Indicator parameters": "Parametry wskaźników",
+    "Non-standard fiscal period length": "Niestandardowa długość roku obrotowego",
+    "nc_valuation_note": (
+        "Spółka NewConnect: mnożniki pochodzą z raportów okresowych/ESEF bez percentyli "
+        "porównawczych względem sektorów GPW."
+    ),
+    "Implied free float ceiling": "Szac. górna granica free float",
+    "100% minus {p}% disclosed": "100% minus {p}% ujawnionych",
+    "Disclosed stakes exceed 100% ({p}%) due to indirect/direct reporting overlap; "
+    "free float is not computed.": (
+        "Suma ujawnionych udziałów przekracza 100% ({p}%) przez nakładanie się udziałów "
+        "bezpośrednich i pośrednich; free float nie jest obliczany."
+    ),
+    "Recent news": "Ostatnie wiadomości",
+    "Changes vs {d}:": "Zmiany wobec {d}:",
+    "Added": "Dodane",
+    "Removed": "Usunięte",
+    "{n} kept": "pozostało: {n}",
+    "Basket deflated SR": "Deflowany Sharpe koszyka",
+    "adjusted across model trials": "skorygowany o liczbę prób modelu",
+    "Avg weekly turnover": "Śr. tygodniowy obrót",
+    "total cost {c}": "łączny koszt {c}",
+    "one-way + two-way rebalance": "rotacja koszyka przy rebalansowaniu",
+    "Feature-group ablations": "Porównanie grup cech (ablacje)",
+    "Variant": "Wariant",
+    "Features": "Cechy",
+    "Total net": "Wynik netto",
+    "Switches": "Zamiany",
+    "adopted": "przyjęty",
+    "Path": "Ścieżka",
+    "Financial history and TTM": "Historia finansowa i TTM",
+    "Insider activity and cluster buys": "Transakcje insiderów i zakupy grupowe",
+    "Implied free float": "Szacowany free float",
+    "g_beta_tbsp": (
+        "Wrażliwość dziennych stóp zwrotu akcji na polski indeks obligacji skarbowych TBSP, "
+        "szacowana łącznie z betą do WIG."
+    ),
+    "g_financials": (
+        "Roczne wyniki pochodzą z raportów ESEF (z oznaczeniem niestandardowej długości roku "
+        "obrotowego). Wynik TTM (ostatnie 12 miesięcy) liczymy wyłącznie wtedy, gdy dostępne "
+        "są spójne narastające raporty śródroczne z bieżącego i poprzedniego roku "
+        "(rok obrotowy + bieżące YTD − poprzednie YTD) lub 4 kolejne samodzielne kwartały "
+        "w tej samej walucie."
+    ),
+    "g_peers": (
+        "Spółki z tego samego sektora GPW (lub grupy sektorów, gdy w samym sektorze są mniej "
+        "niż 3 inne spółki), posortowane według kapitalizacji. Spółki NewConnect nie są "
+        "mieszane z sektorowymi percentylami GPW."
+    ),
+    "g_insider_history": (
+        "Transakcje z art. 19 MAR z ostatnich 12 miesięcy na stronie spółki oraz ostatnich "
+        "90 dni na stronie Insiderzy. Sumy w PLN uwzględniają wyłącznie transakcje w PLN. "
+        "Zakup grupowy to co najmniej 2 różne osoby kupujące akcje tej samej spółki w ciągu "
+        "30 dni."
+    ),
+    "g_free_float": (
+        "Szacowana górna granica free float to 100% minus suma znanych udziałów znacznych "
+        "akcjonariuszy (5% i więcej głosów). Jeśli suma przekracza 100% przez nakładanie się "
+        "udziałów bezpośrednich i pośrednich podmiotów powiązanych, wartość nie jest wyświetlana."
+    ),
+    # cookies, watchlist, risk calculator & list filters
+    "Cookies & preferences": "Cookies i preferencje",
+    "Cookie settings": "Ustawienia cookies",
+    "Accept preferences": "Akceptuj preferencje",
+    "Essential only": "Tylko niezbędne",
+    "cookie_banner_body": (
+        "Undercurrent nie używa żadnych cookies reklamowych, analitycznych ani zewnętrznych. "
+        "Niezbędne cookie zapisuje wyłącznie Twój wybór. Opcjonalne cookies preferencji (tylko w "
+        "Twojej przeglądarce) zapamiętują obserwowaną listę spółek, motyw, ustawienia wykresu i "
+        "kwotę w kalkulatorze ryzyka."
+    ),
+    "cookie_watchlist_hint": (
+        "Włącz cookies preferencji, aby zapisać listę obserwowanych spółek między wizytami."
+    ),
+    "Press / to search": "Naciśnij /, aby wyszukać",
+    "Watch": "Obserwuj",
+    "Watching": "Obserwujesz",
+    "Watchlist": "Obserwowane",
+    "My watchlist": "Moje obserwowane",
+    "Ex-div": "Dywidenda",
+    "Open in screener": "Otwórz w skanerze",
+    "Export JSON": "Eksportuj JSON",
+    "Import JSON": "Importuj JSON",
+    "Export watchlist": "Eksportuj obserwowane",
+    "Import watchlist": "Importuj obserwowane",
+    "Clear": "Wyczyść",
+    "No starred stocks found in tonight’s session.": (
+        "Brak obserwowanych spółek w dzisiejszych notowaniach."
+    ),
+    "Position size (PLN)": "Wielkość pozycji (PLN)",
+    "pos_calc_note": (
+        "Przeliczenie ryzyka i płynności dla wpisanej kwoty w oparciu o powyższy model."
+    ),
+    "Approx. shares": "Ok. liczba akcji",
+    "1-day VaR 95%": "1-dniowy VaR 95%",
+    "1-day VaR 99%": "1-dniowy VaR 99%",
+    "Expected shortfall": "Oczekiwana strata (ES)",
+    "Est. round-trip cost": "Szac. koszt transakcji",
+    "% of daily turnover": "% dziennego obrotu",
+    "Filter reports": "Filtruj raporty",
+    "Ticker, company or title": "Ticker, spółka lub tytuł",
+    "Big moves (±2σ)": "Duże ruchy (±2σ)",
+    "Filter earlier digests": "Filtruj wcześniejsze wydania",
+    "Kind": "Rodzaj",
+    "Holds up": "Utrzymuje się",
+    "Unconfirmed": "Niepotwierdzone",
+    "Eaten by costs": "Zjadane przez koszty",
+    "Untested": "Nieprzetestowane",
+    "Filter shareholders": "Filtruj akcjonariuszy",
+    "Holder or ticker": "Akcjonariusz lub ticker",
 }
 
 EN_OVERRIDES: dict[str, str] = {
@@ -2140,6 +2329,70 @@ EN_OVERRIDES: dict[str, str] = {
     "meta_pipeline": (
         "Nightly data pipeline status, freshness SLO compliance, ESPI/EBI ingestion counts, and "
         "historical run logs for Undercurrent."
+    ),
+    "meta_dividends": (
+        "Dividend history, yields, payout streaks, upcoming ex-dividend dates, and ex-date "
+        "drop ratios across GPW and NewConnect."
+    ),
+    "meta_insiders": (
+        "Insider transactions (Art. 19 MAR) across GPW and NewConnect: 30-day clustered buys, "
+        "90-day top buyers and sellers, and recent filings."
+    ),
+    "dividends_hub_lede": (
+        "GPW and NewConnect companies with past or upcoming dividends: yield, consecutive payout "
+        "streak, approval stage, and ex-date price drop behaviour."
+    ),
+    "dividends_hub_note": (
+        "Yield applies to PLN payouts at the latest close. Drop ratio is the median for "
+        "exchange-confirmed dividends (agreed / checked count in parentheses)."
+    ),
+    "insiders_hub_lede": (
+        "PDMR transactions (Art. 19 MAR) across GPW and NewConnect: 30-day cluster buys, "
+        "90-day leaderboards by PLN value, and recent filings."
+    ),
+    "insiders_hub_note": (
+        "PLN totals sum only PLN-denominated transactions (foreign currencies are not converted). "
+        "A cluster buy marks stocks with 2 or more distinct buyers within 30 days."
+    ),
+    "nc_valuation_note": (
+        "NewConnect stock: multiples come from periodic/ESEF reports without GPW sector peer "
+        "percentiles."
+    ),
+    "g_beta_tbsp": (
+        "Sensitivity of the stock's daily returns to the Polish Treasury Bond Index (TBSP), "
+        "estimated jointly with the stock's beta to WIG."
+    ),
+    "g_financials": (
+        "Annual figures come from ESEF reports (non-standard fiscal period lengths are flagged). "
+        "TTM (trailing twelve months) is computed only when matching cumulative YTD interims "
+        "exist (latest FY + current YTD − prior-year YTD) or when 4 consecutive standalone "
+        "quarters exist in the same currency."
+    ),
+    "g_peers": (
+        "Up to six listed peers from the same GPW sector (falling back to the sector group when "
+        "fewer than three peers share the exact code), sorted by market cap. NewConnect stocks "
+        "are kept out of GPW sector percentile pools."
+    ),
+    "g_insider_history": (
+        "Art. 19 MAR filings over the last 12 months on each stock page and the last 90 days on "
+        "the Insiders hub. PLN totals exclude foreign-currency filings. A cluster buy flags "
+        "stocks with 2+ distinct buyers within 30 days."
+    ),
+    "g_free_float": (
+        "The implied free float ceiling is 100% minus the sum of disclosed major stakes (5%+ of "
+        "votes). When direct and indirect reporting causes disclosed stakes to exceed 100%, no "
+        "free float figure is shown."
+    ),
+    "cookie_banner_body": (
+        "Undercurrent sets zero advertising, analytics, or third-party cookies. One essential "
+        "cookie stores your consent choice. Optional first-party preference cookies save your "
+        "watchlist, theme, chart settings, and calculator amount locally in your browser."
+    ),
+    "cookie_watchlist_hint": (
+        "Enable preference cookies to keep your watchlist saved across visits."
+    ),
+    "pos_calc_note": (
+        "Translates today's VaR, expected shortfall, cost and daily turnover into PLN."
     ),
 }
 

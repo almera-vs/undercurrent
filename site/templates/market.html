@@ -25,19 +25,34 @@
 {% if m.indices %}
 <section class="tiles idx-tiles" aria-label="{{ _('Indices') }}">
   {% for i in m.indices %}
-  <div class="tile">
-    <span>{{ {'MWIG40': 'mWIG40', 'SWIG80': 'sWIG80', 'TBSP.INDEX': 'TBSP'}.get(i.name, i.name) }}</span>
+  {% set lbl = {'MWIG40': 'mWIG40', 'SWIG80': 'sWIG80', 'TBSP.INDEX': 'TBSP'}.get(i.name, i.name) %}
+  <button type="button" class="tile tile-btn{{ ' is-active' if i.name == 'WIG' else '' }}" data-market-index="{{ i.name }}" data-market-label="{{ lbl }}" aria-pressed="{{ 'true' if i.name == 'WIG' else 'false' }}">
+    <span>{{ lbl }}</span>
     <b class="mono">{{ i.close|decimal(2) }} <span class="idx-day {{ i.r1|tone }}">{{ i.r1|pct }}</span></b>
     <small class="mono idx-more"><span><span class="muted">{{ _('20 s.') }}</span> <span class="{{ i.r20|tone }}">{{ i.r20|pct }}</span></span> <span><span class="muted">{{ _('1 y.') }}</span> <span class="{{ i.r250|tone }}">{{ i.r250|pct }}</span></span></small>
-  </div>
+  </button>
   {% endfor %}
 </section>
 {% endif %}
 
+<section class="panel watchlist-panel" id="market-watchlist" data-screener-url="{{ assets }}data/screener.json?v={{ ctx.day }}" data-stock-base="stock/" data-logo-base="{{ assets }}logos/" hidden>
+  <div class="card-head">
+    <h2>★ {{ _('My watchlist') }} <span class="mono muted small">(<span data-watch-count>0</span>)</span></h2>
+    <div class="wl-actions">
+      <a class="btn btn-ghost small" href="screener.html#watch=1">{{ _('Open in screener') }}</a>
+      <button type="button" class="btn btn-ghost small" data-wl-export>{{ _('Export JSON') }}</button>
+      <button type="button" class="btn btn-ghost small" data-wl-import>{{ _('Import JSON') }}</button>
+      <button type="button" class="btn btn-ghost small" data-wl-clear>{{ _('Clear') }}</button>
+    </div>
+  </div>
+  <ul class="wl-grid"></ul>
+  <p class="muted small wl-empty" hidden>{{ _('No starred stocks found in tonight’s session.') }}</p>
+</section>
+
 <div class="split market-split">
   <section class="panel chart-panel">
     <div class="card-head">
-      <h2>WIG</h2>
+      <h2 data-market-title>WIG</h2>
       {% if m.regime is not none and m.regime is defined %}
       <span class="badge {{ 'badge-thin' if m.regime > 0.5 else 'badge-ok' }}">{{ term('regime', _('Stress regime: {p}', p=m.regime|share)) }}</span>
       {% endif %}
@@ -121,7 +136,7 @@
       <tbody>
       {% for r in m.sectors %}
       <tr>
-        <td><a href="screener.html#sector={{ r.key|urlencode }}&tier=tradable">{{ sector_label(r.key) }}</a></td>
+        <td><a href="screener.html#sector={{ r.key|urlencode }}&tier=tradable">{{ sector_label(r.key) }}</a> <button type="button" class="sector-chart-btn" data-market-index="WIG-{{ r.key }}" data-market-label="WIG-{{ r.key }} · {{ sector_label(r.key) }}" aria-pressed="false" title="{{ _('Show WIG-{s} on the main chart', s=r.key) }}">↗</button></td>
         <td class="r mono {{ r.r1|tone }}">{{ r.r1|pct }}</td>
         <td class="r mono {{ r.x5|tone }}">{{ r.x5|pct }}</td>
         <td class="r mono {{ r.x20|tone }}">{{ r.x20|pct }}</td>

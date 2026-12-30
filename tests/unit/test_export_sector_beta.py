@@ -90,7 +90,7 @@ def _make_work(
         }
     )
     w = tmp_path / "work"
-    w.mkdir()
+    w.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(duckdb_path(w)))
     con.register("px", px.to_arrow())
     con.execute(
@@ -289,3 +289,117 @@ def test_calendar_and_dividend_hooks(tmp_path: Path) -> None:
     ]
     sb = json.loads((tool.staging / "stocks" / "PLBBB2.json").read_text(encoding="utf-8"))
     assert sb["cal"] == []
+
+
+def test_nc_valuation_standalone_excluded_from_gpw_pools(tmp_path: Path) -> None:
+    from undercurrent import esef
+
+    stocks = [
+        ("PLGPW1", "GPW1", "GPW", 10.0),
+        ("PLNC01", "NC01", "NC", 20.0),
+    ]
+    w, cal = _make_work(tmp_path, stocks)
+    fy_end = date(cal[-1].year - 1, 12, 31)
+    fy_start = date(fy_end.year, 1, 1)
+    known_at = datetime(cal[-1].year, 1, 10, 10, 0, tzinfo=UTC)
+
+    fact_rows: list[dict[str, object]] = []
+    for isin, rev, op, net, cfo, capex, eq, assets, liab, ca, cl, re_, shares in [
+        (
+            "PLGPW1",
+            100.0,
+            20.0,
+            15.0,
+            25.0,
+            -5.0,
+            80.0,
+            150.0,
+            70.0,
+            60.0,
+            30.0,
+            40.0,
+            10.0,
+        ),
+        (
+            "PLNC01",
+            200.0,
+            40.0,
+            30.0,
+            50.0,
+            -10.0,
+            160.0,
+            300.0,
+            140.0,
+            120.0,
+            60.0,
+            80.0,
+            10.0,
+        ),
+    ]:
+        # Scale up to realistic magnitudes
+        s = 1_000_000.0
+        vals: dict[str, tuple[float, str, date | None]] = {
+            "revenue": (rev * s, "PLN", fy_start),
+            "operating_profit": (op * s, "PLN", fy_start),
+            "net_profit": (net * s, "PLN", fy_start),
+            "operating_cash_flow": (cfo * s, "PLN", fy_start),
+            "capex_combined": (capex * s, "PLN", fy_start),
+            "equity": (eq * s, "PLN", None),
+            "assets": (assets * s, "PLN", None),
+            "liabilities": (liab * s, "PLN", None),
+            "current_assets": (ca * s, "PLN", None),
+            "current_liabilities": (cl * s, "PLN", None),
+            "retained_earnings": (re_ * s, "PLN", None),
+            "shares_weighted": (shares * s, "xbrli:shares", fy_start),
+        }
+        for concept, (val, unit, ps) in vals.items():
+            fact_rows.append(
+                {
+                    "fact_key": f"f-{isin}:{concept}:{ps}:{fy_end}:{unit}",
+                    "filing_id": f"f-{isin}",
+                    "lei": f"LEI{isin}",
+                    "fiscal_period_end": fy_end,
+                    "concept": concept,
+                    "period_start": ps,
+                    "period_end": fy_end,
+                    "value": val,
+                    "unit": unit,
+                    "decimals": 0,
+                    "known_at": known_at,
+                    "isin": isin,
+                    "form": None,
+                }
+            )
+    facts_df = pl.DataFrame(fact_rows, schema=esef.AS_OF_SCHEMA).drop("form")
+    con = duckdb.connect(str(duckdb_path(w)))
+    con.register("f", facts_df.to_arrow())
+    con.execute("create table fundamentals as select * from f")
+    con.close()
+
+    ind = _indicators([("PLGPW1", cal[-1], 111, "Finanse - banki komercyjne", 10_000_000.0)])
+    tool = stock_export.build(w, cal[-1], indicators=ind)
+
+    assert "PLNC01" in tool.valuation
+    nc_val = tool.valuation["PLNC01"]
+    assert nc_val["is_nc"] is True
+    assert nc_val["market_cap"] is not None and nc_val["market_cap"] > 0
+    assert nc_val["pe"] is not None
+    assert nc_val["pbv"] is not None
+    assert nc_val["fcf_yield"] is not None
+    assert nc_val["ebit_yield"] is not None
+    assert nc_val["fscore"] is not None
+    assert nc_val["altman"] is not None
+    assert nc_val["dcf"] is not None
+    # NC must NOT be in GPW percentile pool or peer groups
+    assert nc_val["peer_group"] is None
+    assert nc_val["value_score_pct"] is None
+    assert nc_val["ep_pct"] is None
+    assert "PLNC01" not in tool.peers
+    assert all(p["isin"] != "PLNC01" for peers in tool.peers.values() for p in peers)
+
+    rows = {r["isin"]: r for r in tool.screener}
+    assert rows["PLNC01"]["mcap"] == pytest.approx(nc_val["market_cap"], rel=1e-3)
+    assert rows["PLNC01"]["pe"] is not None
+    assert rows["PLNC01"]["pbv"] is not None
+    assert rows["PLNC01"]["value"] is None
+    assert "cheap" not in rows["PLNC01"]["presets"]

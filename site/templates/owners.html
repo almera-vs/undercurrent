@@ -23,13 +23,19 @@
 </div>
 
 <section class="panel">
+  <div class="hub-controls" role="group" aria-label="{{ _('Filter shareholders') }}">
+    <label class="grow">{{ _('Search') }}
+      <input type="search" id="owners-q" autocomplete="off" placeholder="{{ _('Holder or ticker') }}">
+    </label>
+    <button type="button" class="btn btn-ghost watch-filter-btn" id="owners-watch" aria-pressed="false">★ {{ _('Watchlist') }} <span class="mono">(<span data-watch-count>0</span>)</span></button>
+  </div>
   <div class="card-head"><h2>{{ _('Who bought and who sold') }}</h2><span class="muted small">{{ _('threshold notices, newest first') }}</span></div>
   {% if o.recent %}
   <div class="scroll"><table class="owners-table">
     <thead><tr><th>{{ _('Date') }}</th><th>{{ _('Stock') }}</th><th>{{ _('Holder') }}</th><th class="r">{{ _('Before') }}</th><th class="r">{{ _('After') }}</th><th></th></tr></thead>
     <tbody>
     {% for r in o.recent %}
-    <tr>
+    <tr data-owner-row data-isin="{{ r.stock.isin }}" data-q="{{ ((r.stock.ticker or '') ~ ' ' ~ (r.stock.name or '') ~ ' ' ~ (r.name or ''))|lower }}">
       <td class="mono">{{ r.published|dm }}</td>
       <td>{{ sym(r.stock) }}</td>
       <td>{% if r.name %}{{ r.name }}{% else %}<span class="muted">{{ _('not named in the text') }}</span>{% endif %}</td>
@@ -48,7 +54,7 @@
   {% if o.index %}
   <ul class="holder-grid">
     {% for h in o.index %}
-    <li class="holder-card">
+    <li class="holder-card"{% if h.anchor %} id="{{ h.anchor }}"{% endif %} data-holder-card data-isins="{{ h.stakes|map(attribute='stock')|map(attribute='isin')|join(',') }}" data-q="{{ (h.name ~ ' ' ~ (h.stakes|map(attribute='stock')|map(attribute='ticker')|join(' ')))|lower }}">
       <p class="holder-name"><b>{{ h.name }}</b> <span class="muted small">{{ h.companies }} {{ plural(h.companies, 'company') }}</span></p>
       <p class="holder-stakes">
         {% for s in h.stakes %}<a class="stake-chip" href="stock/{{ s.stock.slug }}.html"><span class="mono">{{ s.stock.ticker }}</span> <small class="mono muted">{{ (s.pct|decimal(1) ~ '%') if s.pct is not none else '5%+' }}</small></a>{% endfor %}
@@ -60,4 +66,43 @@
   <p class="muted small">{{ _('owners_note', lists=cv.lists) }} <a href="how.html#owners">{{ _('How it’s read') }}</a></p>
 </section>
 {% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  var qIn = document.getElementById('owners-q');
+  var watchBtn = document.getElementById('owners-watch');
+  var rows = document.querySelectorAll('tr[data-owner-row]');
+  var cards = document.querySelectorAll('li[data-holder-card]');
+  var watchOnly = false;
+  if (!qIn && !watchBtn) return;
+
+  function apply() {
+    var q = qIn ? qIn.value.trim().toLowerCase() : '';
+    var wl = window.UCWatchlist;
+    rows.forEach(function (tr) {
+      var show = (!q || (tr.dataset.q || '').indexOf(q) !== -1)
+        && (!watchOnly || (wl && wl.has(tr.dataset.isin)));
+      tr.hidden = !show;
+    });
+    cards.forEach(function (li) {
+      var isins = (li.dataset.isins || '').split(',').filter(Boolean);
+      var hasWatched = !watchOnly || (wl && isins.some(function (id) { return wl.has(id); }));
+      var show = (!q || (li.dataset.q || '').indexOf(q) !== -1) && hasWatched;
+      li.hidden = !show;
+    });
+  }
+
+  if (qIn) qIn.addEventListener('input', apply);
+  if (watchBtn) {
+    watchBtn.addEventListener('click', function () {
+      watchOnly = !watchOnly;
+      watchBtn.setAttribute('aria-pressed', String(watchOnly));
+      watchBtn.classList.toggle('is-active', watchOnly);
+      apply();
+    });
+  }
+  window.addEventListener('uc-watchlist-change', function () { if (watchOnly) apply(); });
+})();
+</script>
 {% endblock %}

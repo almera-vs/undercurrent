@@ -22,6 +22,7 @@ Plain rules; nothing is inferred: a stake the text does not state is ``None``.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -170,6 +171,14 @@ def _stem(word: str) -> str:
 def family_name(key: str | None) -> str | None:
     """The display name of an institutional family key, or ``None``."""
     return next((label for k, label, _ in FAMILIES if k == key), None)
+
+
+def holder_anchor(key: str | None) -> str | None:
+    """Stable lowercase ASCII fragment id ``holder-<slug>`` for a holder key."""
+    if key is None:
+        return None
+    slug = re.sub(r"[^a-z0-9]+", "-", normalize(key)).strip("-")
+    return f"holder-{slug}" if slug else None
 
 
 # Lower-case words that belong inside a name: legal forms, fund types, particles.
@@ -730,18 +739,6 @@ def context(work: Path, day: date, stocks: dict[str, dict[str, Any]]) -> dict[st
     obs = pl.read_parquet(path)
     names = display_names(obs)
     reg = register(obs, day)
-    by_isin: dict[str, list[dict[str, Any]]] = {}
-    for r in reg.iter_rows(named=True):
-        by_isin.setdefault(r["isin"], []).append(
-            {**r, "name": names.get(r["holder_key"], r["holder"])}
-        )
-    recent = []
-    for r in changes(obs, day, CHANGE_DAYS).iter_rows(named=True):
-        st = stocks.get(r["isin"])
-        if st is None:
-            continue
-        name = names.get(r["holder_key"] or "", r["holder"]) if r["holder_key"] else r["holder"]
-        recent.append({**r, "stock": st, "name": name})
     index = []
     for r in holders_index(reg).head(24).iter_rows(named=True):
         stakes = sorted(
@@ -755,11 +752,54 @@ def context(work: Path, day: date, stocks: dict[str, dict[str, Any]]) -> dict[st
         index.append(
             {
                 "key": r["holder_key"],
+                "anchor": holder_anchor(r["holder_key"]),
                 "name": names.get(r["holder_key"], r["holder"]),
                 "companies": r["companies"],
                 "stakes": stakes,
             }
         )
+    index_keys = {item["key"] for item in index}
+
+    by_isin: dict[str, list[dict[str, Any]]] = {}
+    for r in reg.iter_rows(named=True):
+        hk = r["holder_key"]
+        by_isin.setdefault(r["isin"], []).append(
+            {
+                **r,
+                "name": names.get(hk, r["holder"]),
+                "anchor": holder_anchor(hk),
+                "in_index": hk in index_keys,
+            }
+        )
+
+    free_float_by_isin: dict[str, dict[str, Any]] = {}
+    for isin, rows in by_isin.items():
+        pcts = [
+            float(r["pct"])
+            for r in rows
+            if not r.get("stale")
+            and r.get("pct") is not None
+            and math.isfinite(float(r["pct"]))
+            and float(r["pct"]) > 0
+        ]
+        if not pcts:
+            continue
+        known_pct = sum(pcts)
+        overlap = known_pct > 100.0
+        free_float_by_isin[isin] = {
+            "known_pct": round(known_pct, 2),
+            "implied_free_float": None if overlap else round(100.0 - known_pct, 2),
+            "holder_count": len(pcts),
+            "overlap": overlap,
+        }
+
+    recent = []
+    for r in changes(obs, day, CHANGE_DAYS).iter_rows(named=True):
+        st = stocks.get(r["isin"])
+        if st is None:
+            continue
+        name = names.get(r["holder_key"] or "", r["holder"]) if r["holder_key"] else r["holder"]
+        recent.append({**r, "stock": st, "name": name})
     notices = obs.filter(pl.col("source") == "notice")
     n = notices.height
     coverage = {
@@ -774,6 +814,7 @@ def context(work: Path, day: date, stocks: dict[str, dict[str, Any]]) -> dict[st
     downs = sum(1 for r in recent if r["direction"] == "down")
     return {
         "by_isin": by_isin,
+        "free_float_by_isin": free_float_by_isin,
         "recent": recent,
         "index": index,
         "coverage": coverage,

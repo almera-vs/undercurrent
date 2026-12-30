@@ -522,6 +522,61 @@ def spark_svg(values: list[float]) -> str:
     )
 
 
+def car_spark_svg(path: Sequence[dict[str, Any]], width: int = 110, height: int = 28) -> str:
+    """Compact inline SVG of a signal's ``mean_car`` path across ``day``.
+
+    Draws a faint horizontal zero line and subtle vertical day-0 tick when day 0 lies inside
+    the range. Coloured ``line-up`` if the final ``mean_car >= 0`` else ``line-down``.
+    Returns ``""`` when fewer than 2 finite points are present.
+    """
+    pts_raw: list[tuple[float, float]] = []
+    for p in path:
+        d = p.get("day")
+        m = p.get("mean_car")
+        if d is None or m is None:
+            continue
+        df, mf = float(d), float(m)
+        if math.isfinite(df) and math.isfinite(mf):
+            pts_raw.append((df, mf))
+    if len(pts_raw) < 2:
+        return ""
+    pts_raw.sort(key=lambda t: t[0])
+    days = [t[0] for t in pts_raw]
+    vals = [t[1] for t in pts_raw]
+    d0, d1 = days[0], days[-1]
+    d_span = (d1 - d0) or 1.0
+    lo, hi = min(*vals, 0.0), max(*vals, 0.0)
+    if hi == lo:
+        lo, hi = lo - 0.005, hi + 0.005
+    span = hi - lo
+    pad_x, pad_y = 2.0, 3.0
+
+    def sx(d: float) -> float:
+        return pad_x + (d - d0) / d_span * (width - 2 * pad_x)
+
+    def sy(v: float) -> float:
+        return pad_y + (hi - v) / span * (height - 2 * pad_y)
+
+    poly = " ".join(f"{sx(d):.1f},{sy(v):.1f}" for d, v in pts_raw)
+    tone = "up" if vals[-1] >= 0 else "down"
+    y0 = sy(0.0)
+    parts = [
+        f'<svg class="car-spark" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        'aria-hidden="true">',
+        f'<line class="zero" x1="{pad_x:.1f}" x2="{width - pad_x:.1f}" '
+        f'y1="{y0:.1f}" y2="{y0:.1f}"/>',
+    ]
+    if d0 <= 0.0 <= d1:
+        x0 = sx(0.0)
+        parts.append(
+            f'<line class="event" x1="{x0:.1f}" x2="{x0:.1f}" '
+            f'y1="{pad_y:.1f}" y2="{height - pad_y:.1f}"/>'
+        )
+    parts.append(f'<polyline class="line line-{tone}" points="{poly}"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def ring_svg(rank: int | None, universe: int, lang: str) -> str:
     """The pick's place in the ranking as a ring: rank 1 of N fills it."""
     if not rank or not universe:

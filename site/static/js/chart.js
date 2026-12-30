@@ -10,8 +10,95 @@
   'use strict';
   var LW = root.LightweightCharts, I = root.UCIndicators;
 
-  var PREFS_KEY = 'uc_chart_prefs_v1';
+  var PREFS_KEY = 'uc_chart_prefs';
+  var PARAMS_KEY = 'uc_chart_params';
   var RANGE_SESSIONS = { '1m': 21, '3m': 63, '6m': 126, '1y': 250, '3y': 750 };
+
+  var PARAM_SPECS = [
+    { key: 'sma1', id: 'param-sma1', min: 2, max: 400, def: 20, type: 'int' },
+    { key: 'sma2', id: 'param-sma2', min: 2, max: 400, def: 50, type: 'int' },
+    { key: 'sma3', id: 'param-sma3', min: 2, max: 400, def: 200, type: 'int' },
+    { key: 'bb', id: 'param-bb', min: 2, max: 200, def: 20, type: 'int' },
+    { key: 'bbK', id: 'param-bb-k', min: 0.5, max: 5, def: 2, type: 'float' },
+    { key: 'rsi', id: 'param-rsi', min: 2, max: 100, def: 14, type: 'int' },
+    { key: 'macdFast', id: 'param-macd-fast', min: 2, max: 100, def: 12, type: 'int' },
+    { key: 'macdSlow', id: 'param-macd-slow', min: 3, max: 200, def: 26, type: 'int' },
+    { key: 'macdSig', id: 'param-macd-sig', min: 2, max: 100, def: 9, type: 'int' }
+  ];
+
+  function defaultParams() {
+    var p = {};
+    PARAM_SPECS.forEach(function (spec) { p[spec.key] = spec.def; });
+    return p;
+  }
+
+  function sanitizeParams(raw, changedKey) {
+    var p = defaultParams();
+    if (raw && typeof raw === 'object') {
+      PARAM_SPECS.forEach(function (spec) {
+        var rawVal = raw[spec.key];
+        if (rawVal === null || rawVal === undefined || rawVal === '') return;
+        var v = Number(rawVal);
+        if (!isFinite(v)) return;
+        if (spec.type === 'int') {
+          p[spec.key] = Math.max(spec.min, Math.min(spec.max, Math.round(v)));
+        } else {
+          p[spec.key] = Math.round(Math.max(spec.min, Math.min(spec.max, v)) * 10) / 10;
+        }
+      });
+    }
+    if (p.macdFast >= p.macdSlow) {
+      if (changedKey === 'macdFast') {
+        if (p.macdFast < 200) p.macdSlow = p.macdFast + 1;
+        else p.macdFast = p.macdSlow - 1;
+      } else {
+        if (p.macdSlow > 2) p.macdFast = p.macdSlow - 1;
+        else p.macdSlow = p.macdFast + 1;
+      }
+    }
+    return p;
+  }
+
+  function storeGet(key) {
+    if (root.UCCookies) return root.UCCookies.get(key);
+    try { return root.localStorage.getItem(key); } catch (e) { return null; }
+  }
+
+  function storeSet(key, val) {
+    if (root.UCCookies) { root.UCCookies.set(key, val, 365); return; }
+    try { root.localStorage.setItem(key, val); } catch (e) { /* ignore */ }
+  }
+
+  function storeRemove(key) {
+    if (root.UCCookies) { root.UCCookies.remove(key); return; }
+    try { root.localStorage.removeItem(key); } catch (e) { /* ignore */ }
+  }
+
+  function loadParams() {
+    try {
+      var raw = storeGet(PARAMS_KEY);
+      if (!raw) return defaultParams();
+      return sanitizeParams(JSON.parse(raw));
+    } catch (e) {
+      return defaultParams();
+    }
+  }
+
+  function saveParams(params) {
+    try {
+      storeSet(PARAMS_KEY, JSON.stringify(params));
+    } catch (e) {
+      /* private browsing or storage full */
+    }
+  }
+
+  function clearParams() {
+    try {
+      storeRemove(PARAMS_KEY);
+    } catch (e) {
+      /* private browsing */
+    }
+  }
 
   function defaultState() {
     return {
@@ -27,7 +114,7 @@
   function loadPrefs() {
     var s = defaultState();
     try {
-      var raw = root.localStorage.getItem(PREFS_KEY);
+      var raw = storeGet(PREFS_KEY);
       if (!raw) return s;
       var saved = JSON.parse(raw);
       if (!saved || typeof saved !== 'object') return s;
@@ -49,7 +136,7 @@
 
   function savePrefs(state) {
     try {
-      root.localStorage.setItem(PREFS_KEY, JSON.stringify({
+      storeSet(PREFS_KEY, JSON.stringify({
         adjusted: state.adjusted,
         overlays: state.overlays,
         panes: state.panes,
@@ -271,12 +358,84 @@
   function stock(el, opts) {
     var labels = opts.labels || {}, t = theme();
     var state = loadPrefs();
+    var params = loadParams();
     var controls = el.querySelector('.chart-controls');
     var host = el.querySelector('.chart-host');
     var legend = el.querySelector('.chart-legend');
     var evList = opts.eventsEl;
-    var compareSel = controls.querySelector('select[data-compare]');
+    var compareSel = controls ? controls.querySelector('select[data-compare]') : null;
     var market, s, d, chart, useFocus = !!opts.focus;
+    var paramTimer = null;
+
+    function syncParamInputs() {
+      PARAM_SPECS.forEach(function (spec) {
+        var input = document.getElementById(spec.id);
+        if (input) input.value = String(params[spec.key]);
+      });
+    }
+
+    function updateParamLabels() {
+      var map = {
+        sma1: 'SMA ' + params.sma1,
+        sma2: 'SMA ' + params.sma2,
+        sma3: 'SMA ' + params.sma3,
+        bb: 'Bollinger ' + params.bb + ', ' + params.bbK,
+        rsi: 'RSI ' + params.rsi,
+        macd: 'MACD ' + params.macdFast + ', ' + params.macdSlow + ', ' + params.macdSig
+      };
+      el.querySelectorAll('[data-param-label]').forEach(function (node) {
+        var k = node.getAttribute('data-param-label');
+        if (k && map[k]) node.textContent = map[k];
+      });
+    }
+
+    function readParamInputs(changedKey) {
+      var raw = Object.assign({}, params);
+      PARAM_SPECS.forEach(function (spec) {
+        var input = document.getElementById(spec.id);
+        if (!input || input.value === '') return;
+        raw[spec.key] = input.value;
+      });
+      return sanitizeParams(raw, changedKey);
+    }
+
+    function applyParams(changedKey, syncInputs) {
+      params = readParamInputs(changedKey);
+      if (syncInputs) syncParamInputs();
+      saveParams(params);
+      updateParamLabels();
+      if (market && s) draw();
+    }
+
+    syncParamInputs();
+    updateParamLabels();
+    PARAM_SPECS.forEach(function (spec) {
+      var input = document.getElementById(spec.id);
+      if (!input) return;
+      input.addEventListener('input', function () {
+        if (paramTimer) clearTimeout(paramTimer);
+        paramTimer = setTimeout(function () {
+          paramTimer = null;
+          if (input.value === '') return;
+          applyParams(spec.key, false);
+        }, 120);
+      });
+      input.addEventListener('change', function () {
+        if (paramTimer) { clearTimeout(paramTimer); paramTimer = null; }
+        applyParams(spec.key, true);
+      });
+    });
+    var resetBtn = document.getElementById('param-reset');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', function () {
+        if (paramTimer) { clearTimeout(paramTimer); paramTimer = null; }
+        clearParams();
+        params = defaultParams();
+        syncParamInputs();
+        updateParamLabels();
+        if (market && s) draw();
+      });
+    }
 
     function syncRangeButtons() {
       controls.querySelectorAll('button[data-range]').forEach(function (x) {
@@ -411,11 +570,11 @@
         return addLine(chart, LW.LineSeries, Object.assign({ color: color }, thin, extra || {}), 0,
                        values, d.times, d.seg);
       }
-      if (state.overlays.sma20) overlay(I.sma(d.c, 20, d.seg), t.violet);
-      if (state.overlays.sma50) overlay(I.sma(d.c, 50, d.seg), t.amber);
-      if (state.overlays.sma200) overlay(I.sma(d.c, 200, d.seg), t.accent);
+      if (state.overlays.sma20) overlay(I.sma(d.c, params.sma1, d.seg), t.violet);
+      if (state.overlays.sma50) overlay(I.sma(d.c, params.sma2, d.seg), t.amber);
+      if (state.overlays.sma200) overlay(I.sma(d.c, params.sma3, d.seg), t.accent);
       if (state.overlays.bb) {
-        var bb = I.bollinger(d.c, d.seg);
+        var bb = I.bollinger(d.c, d.seg, params.bb, params.bbK);
         overlay(bb[0], t.text, { lineStyle: 2 }); overlay(bb[2], t.text, { lineStyle: 2 });
       }
       if (state.overlays.band) {
@@ -460,19 +619,19 @@
       if (state.panes.rsi) {
         var p = addPane();
         var r = addLine(chart, LW.LineSeries, Object.assign({ color: t.violet }, thin), p,
-                        I.rsi(d.c, 14, d.seg), d.times, d.seg);
+                        I.rsi(d.c, params.rsi, d.seg), d.times, d.seg);
         r.createPriceLine({ price: 70, color: t.grid, lineStyle: 2, axisLabelVisible: false });
         r.createPriceLine({ price: 30, color: t.grid, lineStyle: 2, axisLabelVisible: false });
-        paneSeries.push(['RSI 14', r]);
+        paneSeries.push(['RSI ' + params.rsi, r]);
       }
       if (state.panes.macd) {
-        var pm = addPane(), m = I.macd(d.c, d.seg);
+        var pm = addPane(), m = I.macd(d.c, d.seg, params.macdFast, params.macdSlow, params.macdSig);
         var hist = chart.addSeries(LW.HistogramSeries, { priceLineVisible: false, lastValueVisible: false }, pm);
         hist.setData(gapped(d.times.map(function (tm, i) {
           return isFinite(m[2][i]) ? { time: tm, value: m[2][i], color: withAlpha(m[2][i] >= 0 ? t.up : t.down, 0.55) } : { time: tm }; }), d.seg));
         addLine(chart, LW.LineSeries, Object.assign({ color: t.accent }, thin), pm, m[0], d.times, d.seg);
         addLine(chart, LW.LineSeries, Object.assign({ color: t.amber }, thin), pm, m[1], d.times, d.seg);
-        paneSeries.push(['MACD', hist]);
+        paneSeries.push(['MACD ' + params.macdFast + ', ' + params.macdSlow + ', ' + params.macdSig, hist]);
       }
       if (state.panes.atr) {
         var pa = addPane(), a = I.atr(d.h, d.l, d.c, 14, d.seg);
@@ -566,8 +725,8 @@
           ' <span>L <b class="mono">' + fmt(d.l[i], 2) + '</b></span>' +
           ' <span>C <b class="mono">' + fmt(d.c[i], 2) + '</b></span>' +
           ' <b class="mono ' + (isFinite(prev) ? (d.c[i] >= prev ? 'up' : 'down') : '') + '">' + pct(d.c[i] / prev - 1, 2) + '</b>' +
-          ' <span>' + (labels.turnover || 'Turnover') + ' <b class="mono">' + fmt(d.tv[i], 0) + ' k</b></span>' +
-          (isFinite(d.z[i]) ? ' <span>' + (labels.surprise || 'Surprise') + ' <b class="mono">' + fmt(d.z[i], 1) + 'σ</b></span>' : '') +
+          ' <span>' + esc(labels.turnover || 'Turnover') + ' <b class="mono">' + fmt(d.tv[i], 0) + ' k</b></span>' +
+          (isFinite(d.z[i]) ? ' <span>' + esc(labels.surprise || 'Surprise') + ' <b class="mono">' + fmt(d.z[i], 1) + 'σ</b></span>' : '') +
           cmpHtml +
           (evBits.length ? '<span class="legend-ev">' + evBits.join('<br>') + '</span>' : '');
       }
@@ -625,51 +784,134 @@
 
   function market(el, opts) {
     var labels = opts.labels || {}, mData = null, chart = null;
+    var selectedKey = 'WIG';
+    var selectedLabel = 'WIG';
 
-    function drawMarket() {
-      var t = theme(), savedRange = null;
-      if (chart) {
-        try { savedRange = chart.timeScale().getVisibleLogicalRange(); } catch (e) { /* ignore */ }
-        chart.remove();
+    function resolveSeries(key) {
+      if (!mData) return null;
+      var k = String(key || 'WIG');
+      var idxMap = mData.index || mData.indices || {};
+      var secMap = mData.sectors || {};
+      if (idxMap[k] && idxMap[k].length) return idxMap[k];
+      if (secMap[k] && secMap[k].length) return secMap[k];
+      if (k.indexOf('WIG-') !== 0 && secMap['WIG-' + k] && secMap['WIG-' + k].length) {
+        return secMap['WIG-' + k];
       }
+      if (k.indexOf('WIG-') === 0 && secMap[k.slice(4)] && secMap[k.slice(4)].length) {
+        return secMap[k.slice(4)];
+      }
+      if (k === 'WIG' && mData.wig && mData.wig.length) return mData.wig;
+      return null;
+    }
+
+    function syncSwitcherUI() {
+      var controls = document.querySelectorAll('[data-market-index]');
+      controls.forEach(function (ctrl) {
+        var key = ctrl.getAttribute('data-market-index');
+        var active = key === selectedKey;
+        ctrl.setAttribute('aria-pressed', active ? 'true' : 'false');
+        ctrl.classList.toggle('is-active', active);
+      });
+      document.querySelectorAll('[data-market-title]').forEach(function (heading) {
+        heading.textContent = selectedLabel;
+      });
+    }
+
+    function drawMarket(rangeMode) {
+      var t = theme(), savedRange = null;
+      if (chart && rangeMode === 'preserve') {
+        try { savedRange = chart.timeScale().getVisibleLogicalRange(); } catch (e) { /* ignore */ }
+      }
+      if (chart) chart.remove();
       chart = LW.createChart(el, baseOptions(t, opts.height || 380));
-      var wig = mData.index.WIG || [], seg = expandSteps(mData.seg, mData.cal.length);
+      var cal = mData.cal || mData.dates || [];
+      var seg = mData.seg ? expandSteps(mData.seg, cal.length) : cal.map(function () { return 0; });
+      var raw = resolveSeries(selectedKey);
+      var vals = raw ? raw.map(num) : [];
       addLine(chart, LW.AreaSeries, {
         lineColor: t.accent, topColor: withAlpha(t.accent, 0.27), bottomColor: withAlpha(t.accent, 0.02),
-        lineWidth: 2, priceLineVisible: false }, 0, wig.map(num), mData.cal, seg);
-      var stress = chart.addSeries(LW.HistogramSeries, {
-        priceLineVisible: false, lastValueVisible: false, priceFormat: { type: 'percent' } }, 1);
-      stress.setData(gapped(mData.cal.map(function (tm, i) {
-        var v = num(mData.regime[i]);
-        return isFinite(v) ? { time: tm, value: v * 100, color: withAlpha(v > 0.5 ? t.down : t.text, v > 0.5 ? 0.67 : 0.27) } : { time: tm };
-      }), seg));
+        lineWidth: 2, priceLineVisible: false }, 0, vals, cal, seg);
+      var paneIdx = 0, stressPane = -1, breadthPane = -1;
+      if (mData.regime && mData.regime.length) {
+        stressPane = ++paneIdx;
+        var stress = chart.addSeries(LW.HistogramSeries, {
+          priceLineVisible: false, lastValueVisible: false, priceFormat: { type: 'percent' } }, stressPane);
+        stress.setData(gapped(cal.map(function (tm, i) {
+          var v = num(mData.regime[i]);
+          return isFinite(v) ? { time: tm, value: v * 100, color: withAlpha(v > 0.5 ? t.down : t.text, v > 0.5 ? 0.67 : 0.27) } : { time: tm };
+        }), seg));
+      }
       var b = mData.breadth;
-      addLine(chart, LW.LineSeries, {
-        color: t.amber, lineWidth: 1, priceLineVisible: false, lastValueVisible: true,
-        priceFormat: { type: 'percent' } }, 2,
-        b.n200.map(function (n, i) { return n >= 20 ? 100 * b.above200[i] / n : NaN; }), mData.cal, seg);
+      if (b && b.n200 && b.above200) {
+        breadthPane = ++paneIdx;
+        addLine(chart, LW.LineSeries, {
+          color: t.amber, lineWidth: 1, priceLineVisible: false, lastValueVisible: true,
+          priceFormat: { type: 'percent' } }, breadthPane,
+          b.n200.map(function (n, i) { return n >= 20 ? 100 * b.above200[i] / n : NaN; }), cal, seg);
+      }
       var panes = chart.panes();
-      panes[0].setStretchFactor(4); panes[1].setStretchFactor(1); panes[2].setStretchFactor(1.4);
-      var n = mData.cal.length;
-      if (savedRange && isFinite(savedRange.from) && isFinite(savedRange.to)) {
+      if (panes.length) panes[0].setStretchFactor(panes.length >= 3 ? 4 : panes.length === 2 ? 3 : 1);
+      if (stressPane >= 0 && panes[stressPane]) panes[stressPane].setStretchFactor(1);
+      if (breadthPane >= 0 && panes[breadthPane]) panes[breadthPane].setStretchFactor(1.4);
+      var n = cal.length;
+      if (rangeMode === 'preserve' && savedRange && isFinite(savedRange.from) && isFinite(savedRange.to)) {
         chart.timeScale().setVisibleLogicalRange(savedRange);
+      } else if (rangeMode === 'fit') {
+        chart.timeScale().fitContent();
       } else {
         chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 500), to: n + 2 });
       }
       if (opts.legendEl) {
-        opts.legendEl.innerHTML = '<span class="key key-wig"></span> WIG · <span class="key key-stress"></span> ' +
-          esc(labels.stress || 'stress probability') + ' · <span class="key key-breadth"></span> ' +
-          esc(labels.breadth || 'share above SMA200');
+        var bits = ['<span class="key key-wig"></span> ' + esc(selectedLabel)];
+        if (stressPane >= 0) {
+          bits.push('<span class="key key-stress"></span> ' + esc(labels.stress || 'stress probability'));
+        }
+        if (breadthPane >= 0) {
+          bits.push('<span class="key key-breadth"></span> ' + esc(labels.breadth || 'share above SMA200'));
+        }
+        opts.legendEl.innerHTML = bits.join(' · ');
       }
     }
 
-    root.addEventListener('uc-theme-change', function () {
-      if (mData) drawMarket();
+    function selectIndex(key, label) {
+      if (!key) return;
+      selectedKey = key;
+      selectedLabel = label || key;
+      syncSwitcherUI();
+      if (mData) drawMarket('fit');
+    }
+
+    document.addEventListener('click', function (ev) {
+      var target = ev.target && ev.target.closest ? ev.target.closest('[data-market-index]') : null;
+      if (!target) return;
+      var key = target.getAttribute('data-market-index');
+      if (!key) return;
+      var lbl = target.getAttribute('data-market-label') || key;
+      selectIndex(key, lbl);
     });
+
+    root.addEventListener('uc-theme-change', function () {
+      if (mData) drawMarket('preserve');
+    });
+
+    var initialActive = document.querySelector('[data-market-index].is-active, [data-market-index][aria-pressed="true"]');
+    if (initialActive) {
+      var initKey = initialActive.getAttribute('data-market-index');
+      if (initKey) {
+        selectedKey = initKey;
+        selectedLabel = initialActive.getAttribute('data-market-label') || initKey;
+      }
+    }
+    syncSwitcherUI();
 
     getJSON(opts.marketUrl).then(function (m) {
       mData = m;
-      drawMarket();
+      if (!resolveSeries(selectedKey) && resolveSeries('WIG')) {
+        selectedKey = 'WIG';
+        selectedLabel = 'WIG';
+      }
+      syncSwitcherUI();
+      drawMarket('default');
     }).catch(function (err) {
       el.innerHTML = '<p class="muted">' + esc(labels.loadError || 'Chart data could not be loaded.') + '</p>';
       if (root.console) console.error(err);

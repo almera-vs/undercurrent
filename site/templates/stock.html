@@ -12,18 +12,18 @@
   <summary>{{ _('Indicators') }}</summary>
   <fieldset class="checks">
     <legend>{{ _('On the price') }}</legend>
-    <label class="check"><input type="checkbox" data-overlay="sma20"> <span class="sw sw-violet"></span>{{ term('sma', 'SMA 20') }}</label>
-    <label class="check"><input type="checkbox" data-overlay="sma50"> <span class="sw sw-amber"></span>{{ term('sma', 'SMA 50') }}</label>
-    <label class="check"><input type="checkbox" data-overlay="sma200"> <span class="sw sw-accent"></span>{{ term('sma', 'SMA 200') }}</label>
-    <label class="check"><input type="checkbox" data-overlay="bb"> {{ term('bollinger', 'Bollinger 20, 2') }}</label>
+    <label class="check"><input type="checkbox" data-overlay="sma20"> <span class="sw sw-violet"></span>{{ term('sma', '<span data-param-label="sma1">SMA 20</span>'|safe) }}</label>
+    <label class="check"><input type="checkbox" data-overlay="sma50"> <span class="sw sw-amber"></span>{{ term('sma', '<span data-param-label="sma2">SMA 50</span>'|safe) }}</label>
+    <label class="check"><input type="checkbox" data-overlay="sma200"> <span class="sw sw-accent"></span>{{ term('sma', '<span data-param-label="sma3">SMA 200</span>'|safe) }}</label>
+    <label class="check"><input type="checkbox" data-overlay="bb"> {{ term('bollinger', '<span data-param-label="bb">Bollinger 20, 2</span>'|safe) }}</label>
     <label class="check"><input type="checkbox" data-overlay="band"> {{ term('band', _('σ band')) }}</label>
     <label class="check"><input type="checkbox" data-adjusted checked> {{ _('Adjusted for dividends and splits') }}</label>
     <label class="check compare-ctl">{{ _('Compare') }} <select data-compare><option value="none">{{ _('None') }}</option><option value="WIG">WIG</option><option value="sector">{{ _('Sector') }}</option></select></label>
   </fieldset>
   <fieldset class="checks">
     <legend>{{ _('Panes') }}</legend>
-    <label class="check"><input type="checkbox" data-pane="rsi"> {{ term('rsi', 'RSI 14') }}</label>
-    <label class="check"><input type="checkbox" data-pane="macd"> {{ term('macd', 'MACD 12, 26, 9') }}</label>
+    <label class="check"><input type="checkbox" data-pane="rsi"> {{ term('rsi', '<span data-param-label="rsi">RSI 14</span>'|safe) }}</label>
+    <label class="check"><input type="checkbox" data-pane="macd"> {{ term('macd', '<span data-param-label="macd">MACD 12, 26, 9</span>'|safe) }}</label>
     <label class="check"><input type="checkbox" data-pane="atr"> {{ term('atr', 'ATR 14') }}</label>
     <label class="check"><input type="checkbox" data-pane="adx"> {{ term('adx', 'ADX 14') }}</label>
     <label class="check"><input type="checkbox" data-pane="z"> {{ term('surprise', _('Surprise (σ)')) }}</label>
@@ -38,6 +38,21 @@
     <label class="check"><input type="checkbox" data-marker="inside" checked> <span class="dot dot-inside"></span>{{ _('Inside info') }}</label>
     <label class="check"><input type="checkbox" data-marker="cal" checked> <span class="dot dot-ex"></span>{{ _('Calendar') }}</label>
   </fieldset>
+  <details class="ind-params" id="ind-params">
+    <summary>{{ _('Indicator parameters') }}</summary>
+    <div class="ind-params-grid">
+      <label>SMA 1 <input id="param-sma1" type="number" min="2" max="400" step="1" value="20"></label>
+      <label>SMA 2 <input id="param-sma2" type="number" min="2" max="400" step="1" value="50"></label>
+      <label>SMA 3 <input id="param-sma3" type="number" min="2" max="400" step="1" value="200"></label>
+      <label>BB <input id="param-bb" type="number" min="2" max="200" step="1" value="20"></label>
+      <label>BB σ <input id="param-bb-k" type="number" min="0.5" max="5" step="0.1" value="2"></label>
+      <label>RSI <input id="param-rsi" type="number" min="2" max="100" step="1" value="14"></label>
+      <label>MACD fast <input id="param-macd-fast" type="number" min="2" max="100" step="1" value="12"></label>
+      <label>MACD slow <input id="param-macd-slow" type="number" min="3" max="200" step="1" value="26"></label>
+      <label>MACD sig <input id="param-macd-sig" type="number" min="2" max="100" step="1" value="9"></label>
+      <button type="button" class="btn btn-ghost ind-params-reset" id="param-reset">{{ _('Reset') }}</button>
+    </div>
+  </details>
   </details>
 </div>
 <script>if (window.matchMedia('(min-width: 900px)').matches) document.getElementById('chart-opts').open = true;</script>
@@ -49,6 +64,7 @@
   <div>
     <h1>{{ icon(s.isin, s.ticker, assets, big=True) }}<span class="tick-sym big">{{ s.ticker }}</span> <span class="stock-name">{{ s.name|company }}</span></h1>
     <p class="tags">
+      <button type="button" class="btn btn-ghost watch-btn" data-watch-isin="{{ s.isin }}" data-watch-ticker="{{ s.ticker }}" aria-pressed="false">☆ {{ _('Watch') }}</button>
       <span class="chip">{{ 'NewConnect' if s.market == 'NC' else 'GPW' }}</span>
       {% if s.tier %}<span class="badge {{ 'badge-thin' if s.tier == 'thin' else 'badge-ok' }}">{{ {'thin': _('Too thin to trade'), 'tradable': _('Tradable'), 'liquid': _('Liquid')}.get(s.tier, s.tier) }}</span>{% endif %}
       {% if not s.listed %}<span class="badge badge-thin">{{ _('No session since {d}', d=s.last) }}</span>{% endif %}
@@ -121,7 +137,7 @@
   <div class="risk-grid">
     <div>
       <table class="val-table">
-        <thead><tr><th>{{ _('Measure') }}</th><th class="r">{{ _('Value') }}</th><th>{{ term('percentile') }} <small class="muted">({{ {'sector': _('against the sector'), 'group': _('against the sector group')}.get(val.peer_group, _('against all listed stocks')) }})</small></th></tr></thead>
+        <thead><tr><th>{{ _('Measure') }}</th><th class="r">{{ _('Value') }}</th><th>{{ term('percentile') }}{% if not val.is_nc %} <small class="muted">({{ {'sector': _('against the sector'), 'group': _('against the sector group')}.get(val.peer_group, _('against all listed stocks')) }})</small>{% endif %}</th></tr></thead>
         <tbody>
           <tr><td>{{ term('ep', _('Earnings yield')) }}</td><td class="r mono">{{ val.ep|pct }}{% if val.pe %} <small class="muted">{{ term('pe') }} {{ val.pe|decimal(1) }}</small>{% endif %}</td><td>{{ pctbar(val.ep_pct) }}</td></tr>
           <tr><td>{{ term('bp', _('Book to price')) }}</td><td class="r mono">{{ val.bp|decimal(2) }}{% if val.pbv %} <small class="muted">{{ term('pbv') }} {{ val.pbv|decimal(2) }}</small>{% endif %}</td><td>{{ pctbar(val.bp_pct) }}</td></tr>
@@ -158,6 +174,7 @@
     </div>
   </div>
   <p class="muted small">{% if val.fiscal_year_end %}{{ _('Annual report: fiscal year ending {d}.', d=val.fiscal_year_end) }}{% else %}{{ _('No fresh annual report: cash flow, EBIT and quality are missing.') }}{% endif %} <a href="../how.html#valuation">{{ _('How it’s measured') }}</a></p>
+  {% if val.is_nc %}<p class="muted small">{{ _('nc_valuation_note') }}</p>{% endif %}
 </section>
 {% endif %}
 
@@ -174,7 +191,7 @@
     {% if fin.sparks.net_profit %}<div class="fin-spark"><span>{{ _('Net profit') }}</span>{{ fin.sparks.net_profit|safe }}</div>{% endif %}
   </div>
   {% endif %}
-  {% if fin.annual %}
+  {% if fin.annual or fin.ttm %}
   <h3>{{ _('Annual') }}</h3>
   <div class="scroll"><table class="fin-table">
     <thead>
@@ -190,9 +207,22 @@
       </tr>
     </thead>
     <tbody>
+    {% if fin.ttm %}
+      {% set t = fin.ttm %}
+      <tr class="fin-ttm-row">
+        <td class="mono">{{ term('ttm', t.label or 'TTM') }}</td>
+        <td class="r mono">{{ t.revenue|short_pln }}</td>
+        <td class="r mono">{{ t.operating_profit|short_pln }}</td>
+        <td class="r mono">{{ t.net_profit|short_pln }}</td>
+        <td class="r mono">{{ t.operating_cash_flow|short_pln }}</td>
+        <td class="r mono">—</td>
+        <td class="r mono">{{ t.equity|short_pln }}</td>
+        <td class="r mono">—</td>
+      </tr>
+    {% endif %}
     {% for y in fin.annual %}
       <tr>
-        <td class="mono">{{ y.year }}</td>
+        <td class="mono">{{ y.year }}{% if y.nonstandard_period %} <span class="badge badge-warn" title="{{ _('Non-standard fiscal period length') }}">!</span>{% endif %}</td>
         <td class="r mono">{{ y.revenue|short_pln }}{% if y.rev_yoy is not none %} <small class="{{ y.rev_yoy|tone }}">{{ y.rev_yoy|pct }}</small>{% endif %}</td>
         <td class="r mono">{{ y.operating_profit|short_pln }}</td>
         <td class="r mono">{{ y.net_profit|short_pln }}{% if y.net_yoy is not none %} <small class="{{ y.net_yoy|tone }}">{{ y.net_yoy|pct }}</small>{% endif %}</td>
@@ -206,7 +236,7 @@
   </table></div>
   {% endif %}
   {% if fin.quarterly %}
-  <details class="fin-tabs"{% if not fin.annual %} open{% endif %}>
+  <details class="fin-tabs"{% if not fin.annual and not fin.ttm %} open{% endif %}>
     <summary>{{ _('Quarterly') }}</summary>
     <div class="scroll"><table class="fin-table">
       <thead>
@@ -297,6 +327,24 @@
     </dl>
   </div>
   <p class="muted small"><a href="../how.html#var">{{ _('How it’s measured') }}</a></p>
+  {% if r %}
+  <div class="pos-calc" id="pos-calc" data-close="{{ r.close if r.close is not none else '' }}" data-var95="{{ rk.var95 if rk.var95 is not none else '' }}" data-var99="{{ rk.var99 if rk.var99 is not none else '' }}" data-es975="{{ rk.es975 if rk.es975 is not none else '' }}" data-cost="{{ r.cost if r.cost is not none else '' }}" data-turnover-pln="{{ r.turnover if r.turnover is not none else '' }}">
+    <div class="pos-calc-head">
+      <label for="pos-calc-pln">{{ _('Position size (PLN)') }}
+        <input type="number" id="pos-calc-pln" min="100" step="500" value="10000" inputmode="decimal">
+      </label>
+      <span class="muted small">{{ _('pos_calc_note') }}</span>
+    </div>
+    <dl class="pos-calc-grid">
+      <div><dt>{{ _('Approx. shares') }}</dt><dd class="mono" data-calc-out="shares">—</dd></div>
+      <div><dt>{{ _('1-day VaR 95%') }}</dt><dd class="mono" data-calc-out="var95">—</dd></div>
+      <div><dt>{{ _('1-day VaR 99%') }}</dt><dd class="mono" data-calc-out="var99">—</dd></div>
+      <div><dt>{{ _('Expected shortfall') }}</dt><dd class="mono" data-calc-out="es975">—</dd></div>
+      <div><dt>{{ _('Est. round-trip cost') }}</dt><dd class="mono" data-calc-out="cost">—</dd></div>
+      <div><dt>{{ _('% of daily turnover') }}</dt><dd class="mono" data-calc-out="turn">—</dd></div>
+    </dl>
+  </div>
+  {% endif %}
 </section>
 {% endif %}
 
@@ -323,7 +371,7 @@
       <tbody>
       {% for h in rows %}
       <tr{% if h.stale %} class="stale"{% endif %}>
-        <td>{{ h.name }}</td>
+        <td>{% if h.in_index and h.anchor %}<a href="../owners.html#{{ h.anchor }}">{{ h.name }}</a>{% else %}{{ h.name }}{% endif %}</td>
         <td class="r mono">{% if h.pct is not none %}{{ h.pct|decimal(2) }}%{% else %}<span class="muted">{{ _('5% or more') }}</span>{% endif %}</td>
         <td class="r mono small">{{ h.as_of.strftime('%m.%Y') }}</td>
       </tr>
@@ -334,6 +382,9 @@
     {% if own %}
     {% set current = own|rejectattr('stale')|list %}
     {% set older = own|selectattr('stale')|list %}
+    {% if free_float %}
+    <p class="float-note small">{% if free_float.overlap %}<span class="muted">{{ _('Disclosed stakes exceed 100% ({p}%) due to indirect/direct reporting overlap; free float is not computed.', p=free_float.known_pct|decimal(1)) }}</span>{% elif free_float.implied_free_float is not none %}{{ term('free_float', _('Implied free float ceiling')) }}: <b class="mono">{{ free_float.implied_free_float|decimal(1) }}%</b> <span class="muted">({{ _('100% minus {p}% disclosed', p=free_float.known_pct|decimal(1)) }})</span>{% endif %}</p>
+    {% endif %}
     {% if current %}{{ holder_rows(current) }}{% else %}<p class="muted">{{ _('No holder of 5% or more named in the reports of the last three years.') }}</p>{% endif %}
     {% if older %}
     <details class="older-holders"><summary>{{ _('{n} older records (over three years)', n=older|length) }}</summary>{{ holder_rows(older) }}</details>
@@ -411,6 +462,21 @@
     {% endfor %}
     </tbody>
   </table></div>
+</section>
+{% endif %}
+
+{% if stock_news %}
+<section class="panel news-hist-panel">
+  <h2>{{ _('Recent news') }}</h2>
+  <ul class="news-hist-list">
+    {% for n in stock_news[:12] %}
+    <li>
+      <span class="mono muted small">{{ n.date|dm }}{% if n.time %} {{ n.time }}{% endif %}</span>
+      <span class="chip">{{ n.source }}</span>
+      {% if n.url %}<a class="ext" href="{{ n.url }}" rel="noopener nofollow">{{ n.title }} ↗</a>{% else %}<span>{{ n.title }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
 </section>
 {% endif %}
 

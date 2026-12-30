@@ -359,6 +359,103 @@ def stored_items(data_dir: Path, day: date) -> pl.DataFrame:
     return pl.concat(parts).unique(subset=["item_id"], keep="last")
 
 
+def by_isin(
+    data_dir: Path,
+    day: date,
+    *,
+    lookback_days: int = 90,
+    max_per_isin: int = 12,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read historical ``bronze/news`` headlines per ISIN in ``[day - lookback_days, day]``.
+
+    Deduplicates per ISIN by ``item_id`` (falling back to ``(source, url)``), sorts newest
+    first by publication timestamp, prefers non-routine items when any exist, and caps each
+    ISIN at ``max_per_isin`` entries. Returns ``{}`` cleanly if no partitions exist.
+    """
+    since = day - timedelta(days=lookback_days)
+    parts: list[pl.DataFrame] = []
+    d = since
+    while d <= day:
+        df = lake.read_partition(data_dir, "bronze", TABLE, d)
+        if df is not None and df.height:
+            parts.append(df)
+        d += timedelta(days=1)
+    if not parts:
+        return {}
+
+    raw = pl.concat(parts, how="diagonal_relaxed")
+    if "isin" not in raw.columns or "title" not in raw.columns or "published_at" not in raw.columns:
+        return {}
+
+    deduped: dict[str, dict[Any, dict[str, Any]]] = {}
+    for r in raw.iter_rows(named=True):
+        isin_raw = r.get("isin")
+        title_raw = r.get("title")
+        at_raw = r.get("published_at")
+        if isin_raw is None or title_raw is None or at_raw is None:
+            continue
+        isin = str(isin_raw).strip()
+        title = str(title_raw).strip()
+        if not isin or not title:
+            continue
+        if isinstance(at_raw, datetime):
+            at = at_raw.replace(tzinfo=UTC) if at_raw.tzinfo is None else at_raw.astimezone(UTC)
+            loc = at.astimezone(WARSAW)
+            pub_date = loc.date()
+        elif isinstance(at_raw, date):
+            pub_date = at_raw
+            at = datetime.combine(pub_date, time(0, 0), tzinfo=WARSAW).astimezone(UTC)
+            loc = at.astimezone(WARSAW)
+        else:
+            continue
+        if not (since <= pub_date <= day):
+            continue
+
+        source = str(r.get("source") or "")
+        outlet = r.get("outlet")
+        display_source = str(outlet) if outlet is not None and str(outlet).strip() else source
+        url_raw = r.get("url")
+        url = str(url_raw) if url_raw is not None and str(url_raw).strip() else None
+        precision = str(r.get("precision") or "minute")
+        item_id_raw = r.get("item_id")
+        dedup_key: Any = (
+            str(item_id_raw)
+            if item_id_raw is not None and str(item_id_raw).strip()
+            else (source, url)
+        )
+        routine_raw = r.get("routine")
+        routine = bool(routine_raw) if routine_raw is not None else False
+        event_raw = r.get("event")
+        event = bool(event_raw) if event_raw is not None else news.names_event(title)
+
+        entry = {
+            "_at": at,
+            "date": pub_date,
+            "time": "" if precision != "minute" else f"{loc:%H:%M}",
+            "source": display_source,
+            "title": title,
+            "url": url,
+            "event": event,
+            "routine": routine,
+        }
+        bucket = deduped.setdefault(isin, {})
+        prev = bucket.get(dedup_key)
+        if prev is None or at >= prev["_at"]:
+            bucket[dedup_key] = entry
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for isin in sorted(deduped):
+        items = sorted(
+            deduped[isin].values(),
+            key=lambda e: (e["_at"], e["title"], e["url"] or ""),
+            reverse=True,
+        )
+        non_routine = [e for e in items if not e["routine"]]
+        chosen = (non_routine if non_routine else items)[:max_per_isin]
+        out[isin] = [{k: v for k, v in e.items() if k != "_at"} for e in chosen]
+    return out
+
+
 def filings(duckdb_file: Path, isins: Iterable[str], since: datetime) -> pl.DataFrame:
     """The movers' ESPI/EBI filings known since ``since``."""
     import duckdb

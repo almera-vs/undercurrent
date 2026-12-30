@@ -27,11 +27,12 @@
   </div>
   <div class="scroll">
   <table>
-    <thead><tr><th>{{ _('Signal') }}</th><th>{{ _('Verdict') }}</th><th class="r">{{ _('Events') }}</th><th class="r wide">{{ term('excess', _('Avg excess [0,+{h}]', h=horizon)) }}</th><th class="r">{{ term('ci95') }}</th><th class="r">{{ term('hit_rate') }}</th><th class="r">{{ term('q') }}</th><th class="r wide">{{ term('walk_forward', _('Walk-forward after costs')) }}</th><th class="r">{{ term('deflated_sr') }}</th></tr></thead>
+    <thead><tr><th>{{ _('Signal') }}</th><th>{{ _('Path') }}</th><th>{{ _('Verdict') }}</th><th class="r">{{ _('Events') }}</th><th class="r wide">{{ term('excess', _('Avg excess [0,+{h}]', h=horizon)) }}</th><th class="r">{{ term('ci95') }}</th><th class="r">{{ term('hit_rate') }}</th><th class="r">{{ term('q') }}</th><th class="r wide">{{ term('walk_forward', _('Walk-forward after costs')) }}</th><th class="r">{{ term('deflated_sr') }}</th></tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
-        <td class="sig">{{ r.signal_key|label }}<small class="muted">{{ r.signal_key|basis }}</small></td>
+        <td class="sig">{% if r.preset_key %}<a href="screener.html#preset={{ r.preset_key }}">{{ r.signal_key|label }}</a>{% else %}{{ r.signal_key|label }}{% endif %}<small class="muted">{{ r.signal_key|basis }}</small></td>
+        <td class="sig-spark">{{ (r.spark or '')|safe }}</td>
         <td><span class="verdict v-{{ r.verdict }}">{{ tip(r.verdict|verdict, r.verdict|explain) }}</span></td>
         <td class="r mono">{{ r.n|num }}</td>
         <td class="r mono {{ r.mean_car|tone }}">{{ r.mean_car|pct }}</td>
@@ -42,7 +43,7 @@
         <td class="r mono">{{ r.deflated_sharpe|decimal }}</td>
       </tr>
     {% else %}
-      <tr><td colspan="9" class="muted">{{ _('No statistics yet.') }}</td></tr>
+      <tr><td colspan="10" class="muted">{{ _('No statistics yet.') }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

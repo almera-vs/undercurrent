@@ -111,11 +111,12 @@
     var sectorSel = form.querySelector('select[data-field="sector"]');
     var rangeDetails = form.querySelector('.scr-ranges');
     var csvBtn = el.querySelector('.scr-csv'), resetBtn = el.querySelector('.scr-reset');
+    var watchBtn = el.querySelector('[data-watch-filter]');
     var pager = el.querySelector('.scr-pager');
 
     function defaultState() {
       var o = { sort: 'x20', dir: -1, market: 'all', tier: 'tradable', sector: 'all',
-                q: '', preset: 'all', groups: 'base,trend' };
+                q: '', preset: 'all', groups: 'base,trend', watch: '0' };
       RANGE_KEYS.forEach(function (k) { o[k] = ''; });
       return o;
     }
@@ -130,12 +131,14 @@
       });
       o.dir = Number(o.dir) || -1;
       if (!o.sector) o.sector = 'all';
+      o.watch = o.watch === '1' ? '1' : '0';
       RANGE_KEYS.forEach(function (k) { if (o[k] === undefined || o[k] === null) o[k] = ''; });
       return o;
     }
     function writeHash() {
       var keys = ['sort', 'dir', 'market', 'tier', 'q', 'preset', 'groups'];
       if (st.sector && st.sector !== 'all') keys.push('sector');
+      if (st.watch === '1') keys.push('watch');
       RANGE_KEYS.forEach(function (k) {
         if (st[k] !== '' && st[k] !== undefined && st[k] !== null) keys.push(k);
       });
@@ -263,10 +266,14 @@
       var mcapMin = numOrNull(st.mcap_min), dyMin = numOrNull(st.dy_min), peMax = numOrNull(st.pe_max);
       var fscoreMin = numOrNull(st.fscore_min), rsiMin = numOrNull(st.rsi_min), rsiMax = numOrNull(st.rsi_max);
 
+      var wl = root.UCWatchlist;
       var list = rows.filter(function (r) {
+        if (st.watch === '1' && (!wl || !wl.has(r.isin))) return false;
         if (st.market !== 'all' && r.market !== st.market) return false;
-        if (st.tier === 'tradable' && r.tier !== 'tradable' && r.tier !== 'liquid') return false;
-        if (st.tier === 'liquid' && r.tier !== 'liquid') return false;
+        if (st.watch !== '1') {
+          if (st.tier === 'tradable' && r.tier !== 'tradable' && r.tier !== 'liquid') return false;
+          if (st.tier === 'liquid' && r.tier !== 'liquid') return false;
+        }
         if (!matchesSector(r, st.sector)) return false;
         if (mcapMin !== null && !(r.mcap !== null && r.mcap !== undefined && r.mcap >= mcapMin * 1e6)) return false;
         if (dyMin !== null && !(r.dy !== null && r.dy !== undefined && r.dy >= dyMin / 100)) return false;
@@ -298,11 +305,15 @@
       var slice = showAll ? list : list.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
       body.innerHTML = slice.map(function (r) {
+        var watched = wl && wl.has(r.isin);
         return '<tr>' + cols.map(function (c) {
           if (c[0] === 'ticker') {
-            return '<td class="sym"><a href="' + opts.stockBase + r.slug + '.html" class="sym-link">' + icon(r, opts.logoBase) +
-              '<span class="tick-sym">' +
-              C.esc(r.ticker) + '</span></a><small class="muted">' + C.esc(r.name || '') +
+            return '<td class="sym"><span class="sym-cell"><button type="button" class="star-btn' +
+              (watched ? ' is-watched' : '') + '" data-watch-isin="' + C.esc(r.isin) +
+              '" aria-pressed="' + String(!!watched) + '" aria-label="Watch">' +
+              (watched ? '★' : '☆') + '</button><a href="' + opts.stockBase + r.slug +
+              '.html" class="sym-link">' + icon(r, opts.logoBase) + '<span class="tick-sym">' +
+              C.esc(r.ticker) + '</span></a></span><small class="muted">' + C.esc(r.name || '') +
               (r.market === 'NC' ? ' · NC' : '') + '</small></td>';
           }
           var v = cell(c[1], r[c[0]]);
@@ -313,6 +324,11 @@
         }).join('') + '</tr>';
       }).join('') || '<tr><td colspan="' + cols.length + '" class="muted">' + C.esc(labels.none) + '</td></tr>';
 
+      if (watchBtn) {
+        watchBtn.setAttribute('aria-pressed', String(st.watch === '1'));
+        watchBtn.classList.toggle('is-active', st.watch === '1');
+      }
+      if (wl) wl.syncButtons();
       renderPager(list.length);
       writeHash();
     }
@@ -368,6 +384,16 @@
     });
     if (rangeDetails && hasActiveRange()) rangeDetails.open = true;
 
+    if (watchBtn) {
+      watchBtn.addEventListener('click', function () {
+        st.watch = st.watch === '1' ? '0' : '1';
+        page = 1;
+        render();
+      });
+    }
+    root.addEventListener('uc-watchlist-change', function () {
+      if (rows.length && st.watch === '1') render();
+    });
     if (resetBtn) {
       resetBtn.addEventListener('click', function () {
         var groups = st.groups;

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -857,6 +858,9 @@ def context(
 
     dividends = []
     history_by_isin: dict[str, list[dict[str, Any]]] = {}
+    hist_all_by_isin: dict[str, list[dict[str, Any]]] = {}
+    upcoming_by_isin: dict[str, list[dict[str, Any]]] = {}
+    paid_years_by_isin: dict[str, set[int]] = {}
     upcoming_ex_isins: set[str] = set()
     markers_by_isin: dict[str, list[dict[str, Any]]] = {}
     seen_markers: dict[str, set[tuple[date, str, str]]] = {}
@@ -879,8 +883,10 @@ def context(
             ex_d: date | None = r.get("ex_date")
             pay_d: date | None = r.get("pay_date")
             pub_d: date | None = r.get("published")
+            raw_fy = r.get("fiscal_year")
+            fy: int | None = int(raw_fy) if raw_fy is not None else None
             close = closes.get(isin)
-            dy = dps / close if dps and close and ccy == "PLN" else None
+            dy = dps / close if dps and dps > 0 and close and close > 0 and ccy == "PLN" else None
             row = {**r, "yield": dy}
             add(isin, ex_d, "ex", div=row)
             add(isin, pay_d, "pay", div=row)
@@ -888,6 +894,19 @@ def context(
                 (ex_d and ex_d > day) or (ex_d is None and pay_d and pay_d > day)
             ):
                 dividends.append({**row, "stock": stocks[isin]})
+            if isin in stocks and ((ex_d and ex_d > day) or (pay_d and pay_d > day)):
+                upcoming_by_isin.setdefault(isin, []).append(row)
+            if dps is not None and dps > 0:
+                streak_fy = fy
+                if streak_fy is None:
+                    ref_d = ex_d or pay_d or pub_d
+                    if ref_d is not None:
+                        if str(r["stage"]) == "interim" and ref_d.month >= 7:
+                            streak_fy = ref_d.year
+                        else:
+                            streak_fy = ref_d.year - 1
+                if streak_fy is not None:
+                    paid_years_by_isin.setdefault(isin, set()).add(streak_fy)
             if ex_d is not None and day < ex_d <= until:
                 upcoming_ex_isins.add(isin)
             if ex_d is not None:
@@ -928,25 +947,129 @@ def context(
                     year = pay_d.year
                 else:
                     year = pub_d.year if pub_d is not None else day.year
-                history_by_isin.setdefault(isin, []).append(
-                    {
-                        "year": year,
-                        "dps": dps,
-                        "currency": ccy,
-                        "ex_date": ex_d,
-                        "pay_date": pay_d,
-                        "stage": str(r["stage"]),
-                        "yield": hist_yield,
-                        "drop_ratio": drop_ratio,
-                        "agrees": agrees,
-                    }
-                )
+                hist_row = {
+                    "year": year,
+                    "fiscal_year": fy,
+                    "dps": dps,
+                    "currency": ccy,
+                    "ex_date": ex_d,
+                    "pay_date": pay_d,
+                    "stage": str(r["stage"]),
+                    "yield": hist_yield,
+                    "drop_ratio": drop_ratio,
+                    "agrees": agrees,
+                }
+                history_by_isin.setdefault(isin, []).append(hist_row)
+                hist_all_by_isin.setdefault(isin, []).append(hist_row)
     for isin, items in history_by_isin.items():
         items.sort(
             key=lambda d: (d["ex_date"] or d["pay_date"] or date.min, d["pay_date"] or date.min),
             reverse=True,
         )
         history_by_isin[isin] = items[:HISTORY_LIMIT]
+
+    hub_rows: list[dict[str, Any]] = []
+    for isin in sorted(set(upcoming_by_isin) | set(hist_all_by_isin)):
+        st = stocks.get(isin)
+        if st is None:
+            continue
+        up_list = upcoming_by_isin.get(isin, [])
+        past_all = hist_all_by_isin.get(isin, [])
+        past_paid = [h for h in past_all if h["dps"] is not None and h["dps"] > 0]
+        if up_list:
+            chosen = min(
+                up_list,
+                key=lambda r: r.get("ex_date") or r.get("pay_date") or date.max,
+            )
+            upcoming = True
+            stage = str(chosen["stage"])
+            dps_val = _finite_float(chosen.get("dps"))
+            ccy_val = str(chosen.get("currency") or "PLN").strip().upper() or "PLN"
+            close = _finite_float(closes.get(isin))
+            yield_val = (
+                dps_val / close
+                if dps_val is not None
+                and dps_val > 0
+                and close is not None
+                and close > 0
+                and ccy_val == "PLN"
+                else None
+            )
+            ex_val: date | None = chosen.get("ex_date")
+            pay_val: date | None = chosen.get("pay_date")
+            raw_fy = chosen.get("fiscal_year")
+            fy_val: int | None = int(raw_fy) if raw_fy is not None else None
+        elif past_paid:
+            chosen = max(
+                past_paid,
+                key=lambda h: (
+                    h["ex_date"] or h["pay_date"] or date.min,
+                    h["pay_date"] or date.min,
+                ),
+            )
+            upcoming = False
+            stage = "past"
+            dps_val = _finite_float(chosen.get("dps"))
+            ccy_val = str(chosen.get("currency") or "PLN").strip().upper() or "PLN"
+            close = _finite_float(closes.get(isin))
+            yield_val = (
+                dps_val / close
+                if dps_val is not None
+                and dps_val > 0
+                and close is not None
+                and close > 0
+                and ccy_val == "PLN"
+                else None
+            )
+            ex_val = chosen.get("ex_date")
+            pay_val = chosen.get("pay_date")
+            fy_val = chosen.get("fiscal_year")
+        else:
+            continue
+
+        paid_years = paid_years_by_isin.get(isin, set())
+        years_paid = len(paid_years)
+        streak = 0
+        if paid_years:
+            yr_cur = max(paid_years)
+            while yr_cur in paid_years:
+                streak += 1
+                yr_cur -= 1
+        checked_rows = [h for h in past_all if h["agrees"] is not None]
+        agreed_rows = [h for h in checked_rows if h["agrees"] is True]
+        drop_vals = [
+            float(h["drop_ratio"])
+            for h in agreed_rows
+            if h["drop_ratio"] is not None and math.isfinite(float(h["drop_ratio"]))
+        ]
+        median_drop = float(statistics.median(drop_vals)) if drop_vals else None
+        hub_rows.append(
+            {
+                "isin": isin,
+                "stock": st,
+                "dps": dps_val,
+                "currency": ccy_val,
+                "yield": yield_val,
+                "stage": stage,
+                "upcoming": upcoming,
+                "ex_date": ex_val,
+                "pay_date": pay_val,
+                "fiscal_year": fy_val,
+                "streak": streak,
+                "years_paid": years_paid,
+                "median_drop": median_drop,
+                "checked_n": len(checked_rows),
+                "agreed_n": len(agreed_rows),
+            }
+        )
+    hub_rows.sort(
+        key=lambda r: (
+            not r["upcoming"],
+            r["ex_date"] or date.max,
+            -(r["yield"] or 0.0),
+            str(r["stock"].get("ticker") or ""),
+        )
+    )
     if not meets.is_empty():
         for r in meets.filter(pl.col("status") == "convened").iter_rows(named=True):
             add(r["isin"], r["meeting_date"], r["kind"], report_id=r["report_id"])
@@ -993,6 +1116,7 @@ def context(
         "history_by_isin": history_by_isin,
         "upcoming_ex_isins": upcoming_ex_isins,
         "markers_by_isin": markers_by_isin,
+        "hub": hub_rows,
     }
 
 

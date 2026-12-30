@@ -567,7 +567,7 @@ def test_stock_template_renders_cleanly_when_new_panels_absent() -> None:
 
 def test_beta_tbsp_term_and_new_i18n_keys() -> None:
     assert "beta_tbsp" in terms.TERMS
-    assert terms.HOW["beta_tbsp"] == "beta"
+    assert terms.HOW["beta_tbsp"] == "beta-tbsp"
     for lang in i18n.LANGS:
         assert len(terms.definition("beta_tbsp", lang)) <= 220
         assert "Undercurrent" not in terms.definition("beta_tbsp", lang)

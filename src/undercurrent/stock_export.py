@@ -144,6 +144,24 @@ def _price(x: Any) -> float | None:
     return round(float(x), 4)
 
 
+def _split_crossed_since(
+    ref_day: date | None,
+    series: tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]] | None,
+) -> bool:
+    """True when a segment break, quarantine, or large factor jump occurred after ``ref_day``."""
+    if ref_day is None or series is None:
+        return False
+    dates, f, quar, seg_at_pos = series
+    j = bisect.bisect_right(dates, ref_day) - 1
+    if j < 0 or not len(f):
+        return False
+    return bool(
+        seg_at_pos[j] != seg_at_pos[-1]
+        or bool(quar[j + 1 :].any())
+        or (f[j] > 0 and f[-1] > 0 and abs(math.log(f[-1] / f[j])) > math.log(1.35))
+    )
+
+
 def _sanitize_stale_gpw(
     g: dict[str, Any] | None,
     day: date,
@@ -155,16 +173,7 @@ def _sanitize_stale_gpw(
     g_day = g.get("trade_date")
     if not isinstance(g_day, date) or g_day >= day:
         return g
-    dates, f, quar, seg_at_pos = series
-    j_g = bisect.bisect_right(dates, g_day) - 1
-    if j_g < 0 or not len(f):
-        return g
-    split_crossed = (
-        seg_at_pos[j_g] != seg_at_pos[-1]
-        or bool(quar[j_g + 1 :].any())
-        or (f[j_g] > 0 and f[-1] > 0 and abs(math.log(f[-1] / f[j_g])) > math.log(1.35))
-    )
-    if split_crossed:
+    if _split_crossed_since(g_day, series):
         return {**g, "shares": None, "market_value_pln": None}
     return g
 
@@ -208,11 +217,13 @@ def _add_valuation(
     ]
     | None = None,
     sector_index_map: dict[int, str] | None = None,
+    closes_nc: dict[str, float] | None = None,
 ) -> None:
-    """Valuation of every listed main-market stock (``valuation.py``).
+    """Valuation of listed main-market stocks, and standalone PLN valuation for NewConnect.
 
-    Into the screener rows, ``tool.valuation`` and ``tool.peers``; peers are ranked among
-    these stocks.
+    Into the screener rows, ``tool.valuation`` and ``tool.peers``. Percentile pools
+    (``valuation.percentiles``) and peer groups (``_build_peers``) remain strictly scoped to
+    GPW main-market stocks.
     """
     from undercurrent import esef
 
@@ -313,6 +324,110 @@ def _add_valuation(
             row["presets"].append("distress")
 
     _build_peers(tool, rows, screener)
+
+    # NewConnect standalone valuation: never mixed into GPW percentile pools or peer groups.
+    if not closes_nc:
+        return
+    for isin, close in closes_nc.items():
+        if isin in tool.valuation:
+            continue
+        rep = valuation.report_on(reports.get(isin, []), day)
+        if rep is None or rep["currency"] != "PLN":
+            continue
+        series = price_factors.get(isin) if price_factors else None
+        g = _sanitize_stale_gpw(table.get(isin), day, series)
+        y = valuation.yields(close, g, rep)
+        # Report-based share counts are pre-split if a split/quarantined jump followed FY end.
+        if y.get("shares_source") == "report" and _split_crossed_since(
+            rep["fiscal_year_end"], series
+        ):
+            y = {
+                **y,
+                "market_cap": None,
+                "shares": None,
+                "shares_source": None,
+                "ep": None,
+                "bp": None,
+                "fcf_yield": None,
+                "ebit_yield": None,
+            }
+        sector = g["sector"] if g else None
+        raw_code = g["sector_code"] if g else None
+        sector_code = int(raw_code) if raw_code is not None else None
+        f = valuation.piotroski(rep["cur"], rep["prev"])
+        z = (
+            None
+            if valuation.is_financial(sector)
+            else valuation.altman(rep["cur"], y["market_cap"])
+        )
+        dcf = {
+            f"{rate:.2f}": valuation.implied_growth(y["fcf"], y["market_cap"], rate)
+            for rate in valuation.DISCOUNT_RATES
+        }
+        ep_val = y.get("ep")
+        bp_val = y.get("bp")
+        pe_val = (
+            1 / ep_val if ep_val is not None and ep_val > 0 and math.isfinite(1 / ep_val) else None
+        )
+        pbv_val = (
+            1 / bp_val if bp_val is not None and bp_val > 0 and math.isfinite(1 / bp_val) else None
+        )
+        nc_detail: dict[str, Any] = {
+            k: y.get(k)
+            for k in (
+                "market_cap",
+                "shares",
+                "shares_source",
+                "ep",
+                "bp",
+                "fcf",
+                "fcf_yield",
+                "ebit_yield",
+                "dividend_yield",
+            )
+        }
+        nc_detail |= {
+            "sector": sector,
+            "sector_code": sector_code,
+            "peer_group": None,
+            "value_score": None,
+            "value_score_pct": None,
+            **{f"{k}_pct": None for k in valuation.YIELD_KEYS},
+            "pe": pe_val,
+            "pbv": pbv_val,
+            "fscore": f,
+            "altman": z,
+            "dcf": dcf if any(x is not None for x in dcf.values()) else None,
+            "fiscal_year_end": rep["fiscal_year_end"],
+            "report_known_at": rep["known_at"],
+            "gpw_report_date": g["report_date"] if g else None,
+            "stale": None,
+            "gpw_day": g["trade_date"] if g else None,
+            "is_nc": True,
+        }
+        tool.valuation[isin] = nc_detail
+        row = screener.get(isin)
+        if row is None:
+            continue
+        idx_key = _sector_index_key(sector_code, index_map)
+        row |= {
+            "sector": sector,
+            "sector_group": valuation.sector_group(sector),
+            "sector_code": sector_code,
+            "sector_index": idx_key,
+            "mcap": _r(nc_detail["market_cap"]),
+            "pe": _r(nc_detail["pe"], 3),
+            "pbv": _r(nc_detail["pbv"], 3),
+            "dy": _r(nc_detail["dividend_yield"], 3),
+            "fcfy": _r(nc_detail["fcf_yield"], 3),
+            "value": None,
+            "fscore": f["score"] if f and f["seen"] >= valuation.QUALITY_SEEN else None,
+            "altman": _r(z["z"], 3) if z else None,
+        }
+        if f and f["seen"] >= valuation.QUALITY_SEEN and f["score"] >= valuation.QUALITY:
+            row["presets"].append("quality")
+        if z and z["zone"] == "distress":
+            row["presets"].append("distress")
 
 
 def _build_peers(
@@ -711,6 +826,7 @@ def build(
     names = dict(zip(src["names"]["isin"].to_list(), src["names"]["name"].to_list(), strict=True))
     fund = _fundamentals(src["facts"], day)
     val_in: dict[str, float] = {}  # listed main-market stocks: last close
+    val_in_nc: dict[str, float] = {}  # listed NewConnect stocks: last close
     val_factors: dict[
         str, tuple[list[date], FloatArray, npt.NDArray[np.bool_], npt.NDArray[np.int64]]
     ] = {}
@@ -907,6 +1023,9 @@ def build(
         if market == "GPW":
             val_in[isin] = float(c[-1])
             val_factors[isin] = (dates, f, quar, seg_at_pos)
+        elif market == "NC":
+            val_in_nc[isin] = float(c[-1])
+            val_factors[isin] = (dates, f, quar, seg_at_pos)
         rvol = ta.relative(tv, ta.RVOL_N, sseg)[-1]
         adx = ta.adx(ind["h"], ind["l"], adj, ta.ADX_N, sseg)[0][-1]
         tool.screener.append(
@@ -955,6 +1074,7 @@ def build(
         day,
         val_factors,
         sector_index_map=sector_index_map,
+        closes_nc=val_in_nc,
     )
     tool.market = _market_summary(tool, cal, idx_close, regime, seg)
     sec_closes = sectors.sector_closes(src["sectors"], idx, n_cal)

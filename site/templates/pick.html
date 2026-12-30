@@ -140,6 +140,15 @@
     {% endfor %}
   </ol>
   <p class="muted small">{{ _('Weight in the basket; beside each name, the expected result vs WIG over 20 sessions.') }}</p>
+  {% if k.basket.diff %}
+  {% set df = k.basket.diff %}
+  <div class="basket-diff">
+    <span class="muted small">{{ _('Changes vs {d}:', d=df.prev_week) }}</span>
+    {% if df.added %}<span class="diff-group diff-added"><b>+ {{ _('Added') }}:</b> {% for a in df.added %}{% if a.slug %}<a href="stock/{{ a.slug }}.html" class="mono">{{ a.ticker }}</a>{% else %}<span class="mono">{{ a.ticker }}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+    {% if df.removed %}<span class="diff-group diff-removed"><b>− {{ _('Removed') }}:</b> {% for r in df.removed %}{% if r.slug %}<a href="stock/{{ r.slug }}.html" class="mono">{{ r.ticker }}</a>{% else %}<span class="mono">{{ r.ticker }}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+    <span class="diff-group diff-kept muted">{{ _('{n} kept', n=df.kept_n) }}</span>
+  </div>
+  {% endif %}
 </section>
 {% endif %}
 {% endif %}
@@ -155,6 +164,8 @@
     <div class="kpi"><span>{{ _('Top 10 vs all liquid stocks') }}</span><b class="mono {{ s.top10_total|tone }}">{{ s.top10_total|pct }}</b><small>{{ _('vs {b} for all, against WIG, before costs', b=s.basket_total|pct) }}</small></div>
     {% if s.basket_weeks %}<div class="kpi"><span>{{ _('The basket, after costs') }}</span><b class="mono {{ s.basket_total_net|tone }}">{{ s.basket_total_net|pct }}</b><small>{{ term('out_of_sample', _('{w} weeks on unseen data', w=s.basket_weeks)) }}{% if s.basket_active_total_net is not none %} · {{ _('vs all liquid stocks: {a}', a=s.basket_active_total_net|pct) }}{% endif %}{% if k.basket and k.basket.live_weeks %} · {{ _('live: {r} over {w} weeks', r=k.basket.live_total|pct, w=k.basket.live_weeks) }}{% endif %}</small></div>{% endif %}
     <div class="kpi"><span>{{ _('The single pick, after costs') }}</span><b class="mono {{ s.total_net|tone }}">{{ s.total_net|pct }}</b><small>{{ term('out_of_sample', _('{w} weeks on unseen data', w=s.oos_weeks)) }}</small></div>
+    {% if s.basket_deflated_sharpe is defined and s.basket_deflated_sharpe is not none %}<div class="kpi"><span>{{ term('deflated_sr', _('Basket deflated SR')) }}</span><b class="mono">{{ s.basket_deflated_sharpe|decimal(2) }}</b><small>{{ _('adjusted across model trials') }}</small></div>{% endif %}
+    {% if s.basket_turnover is defined and s.basket_turnover is not none %}<div class="kpi"><span>{{ _('Avg weekly turnover') }}</span><b class="mono">{{ s.basket_turnover|share }}</b><small>{% if s.basket_cost_total is defined and s.basket_cost_total is not none %}{{ _('total cost {c}', c=s.basket_cost_total|share) }}{% else %}{{ _('one-way + two-way rebalance') }}{% endif %}</small></div>{% endif %}
     {% if s.band_coverage is not none %}<div class="kpi"><span>{{ term('band90', _('How often the result fell inside the 90% band')) }}</span><b class="mono">{{ s.band_coverage|share }}</b><small>{% if s.live_coverage is not none %}{{ _('live: {c} over {w} weeks', c=s.live_coverage|share, w=s.ledger_scored_weeks) }}{% else %}{{ _('out of sample; no live week scored yet') }}{% endif %}</small></div>{% endif %}
   </div>
   {% if k.backtest_chart %}{{ k.backtest_chart[lang]|safe }}{% endif %}
@@ -182,6 +193,26 @@
       </tbody>
     </table></div>
   </details>
+  {% if k.ablation %}
+  <details class="weights">
+    <summary>{{ _('Feature-group ablations') }}</summary>
+    <div class="scroll"><table class="ablation-table">
+      <thead><tr><th>{{ _('Variant') }}</th><th class="r">{{ _('Features') }}</th><th class="r">{{ term('ic', 'IC') }}</th><th class="r">t</th><th class="r">{{ _('Total net') }}</th><th class="r">{{ _('Switches') }}</th></tr></thead>
+      <tbody>
+      {% for a in k.ablation %}
+      <tr{% if a.adopted %} class="is-adopted"{% endif %}>
+        <td class="mono">{{ a.variant }}{% if a.adopted %} <span class="badge badge-ok">{{ _('adopted') }}</span>{% endif %}</td>
+        <td class="r mono">{{ a.features }}</td>
+        <td class="r mono {{ a.ic_mean|tone }}">{{ a.ic_mean|decimal(3) }}</td>
+        <td class="r mono">{{ a.ic_t|decimal(1) }}</td>
+        <td class="r mono {{ a.total_net|tone }}">{{ a.total_net|pct }}</td>
+        <td class="r mono">{{ a.switches|num }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+  </details>
+  {% endif %}
   <p class="small"><a href="how.html#pick">{{ _('How the model works and its limits') }} →</a></p>
 </section>
 {% endif %}

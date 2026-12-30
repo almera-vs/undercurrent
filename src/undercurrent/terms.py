@@ -202,6 +202,31 @@ TERMS: dict[str, tuple[str, str, str, str]] = {
         "Board members and people closely associated with them. They must disclose their "
         "trades in the company's shares.",
     ),
+    "cluster_buy": (
+        "Zakup grupowy",
+        "Co najmniej dwie różne osoby z zarządu, rady nadzorczej lub blisko z nimi związane "
+        "kupiły akcje tej samej spółki w ciągu 30 dni.",
+        "Cluster buy",
+        "Two or more distinct board members or closely associated people bought shares of "
+        "the same company within 30 days.",
+    ),
+    "free_float": (
+        "Free float (szacunek)",
+        "Szacowana górna granica akcji w wolnym obrocie: 100% minus suma znanych udziałów "
+        "znacznych akcjonariuszy (5% i więcej głosów).",
+        "Free float (ceiling)",
+        "Implied upper bound on shares in public float: 100% minus the sum of disclosed "
+        "major stakes (5% of votes or more).",
+    ),
+    "ttm": (
+        "TTM (12 mies.)",
+        "Wyniki kroczące za ostatnie 12 miesięcy: policzone jako ostatni rok obrotowy plus "
+        "bieżący okres narastająco minus analogiczny okres rok wcześniej (lub suma 4 "
+        "kwartałów).",
+        "TTM (12 mo)",
+        "Trailing twelve months: computed as the latest fiscal year plus current YTD minus "
+        "prior-year YTD (or the sum of 4 standalone quarters).",
+    ),
     "day0": (
         "Dzień 0",
         "Sesja, na której raport po raz pierwszy mógł wpłynąć na kurs.",
@@ -483,7 +508,10 @@ HOW: dict[str, str] = {
     "band": "sigma",
     "vol_pct": "var",
     "beta": "beta",
-    "beta_tbsp": "beta",
+    "beta_tbsp": "beta-tbsp",
+    "free_float": "free-float",
+    "ttm": "financials",
+    "cluster_buy": "insider-history",
     "surprise": "surprise",
     "var": "var",
     "es": "var",

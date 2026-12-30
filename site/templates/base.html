@@ -24,7 +24,7 @@
 {% endif %}
 {% block robots %}{% if page == 'not_found' %}<meta name="robots" content="noindex">{% endif %}{% endblock %}
 <link rel="alternate" type="application/atom+xml" title="{{ _('Undercurrent · Reports feed') }}" href="{{ root }}feed.xml">
-<script>(function(){var t=null;try{t=localStorage.getItem('uc_theme');}catch(e){}if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}document.documentElement.dataset.theme=t;})();</script>
+<script>window.UC_BASE_PATH={{ (base_path|default('/'))|tojson }};(function(){var t=null;try{var m=document.cookie.match(/(?:^|;\s*)uc_consent=([^;]+)/);if(m&&decodeURIComponent(m[1])==='all'){var tm=document.cookie.match(/(?:^|;\s*)uc_theme=([^;]+)/);if(tm)t=decodeURIComponent(tm[1]);if(t!=='light'&&t!=='dark')t=localStorage.getItem('uc_theme');}}catch(e){}if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}document.documentElement.dataset.theme=t;})();</script>
 <link rel="stylesheet" href="{{ assets }}static/style.css?v={{ ctx.day }}">
 {% block json_ld %}{% if json_ld %}<script type="application/ld+json">{{ json_ld|tojson }}</script>{% endif %}{% endblock %}
 </head>
@@ -43,8 +43,10 @@
     <a href="{{ root }}calendar.html" {% if page == 'calendar' %}aria-current="page"{% endif %}>{{ _('Calendar') }}</a>
     <a href="{{ root }}pick.html" {% if page == 'pick' %}aria-current="page"{% endif %}>★ {{ _('Stock of the week') }}</a>
     <details class="more">
-      <summary {% if page in ('archive', 'pipeline', 'glossary', 'how', 'owners') %}aria-current="page"{% endif %}>{{ _('More') }}</summary>
+      <summary {% if page in ('archive', 'pipeline', 'glossary', 'how', 'owners', 'dividends', 'insiders') %}aria-current="page"{% endif %}>{{ _('More') }}</summary>
       <div class="more-menu">
+        <a href="{{ root }}dividends.html" {% if page == 'dividends' %}aria-current="page"{% endif %}>{{ _('Dividends') }}</a>
+        <a href="{{ root }}insiders.html" {% if page == 'insiders' %}aria-current="page"{% endif %}>{{ _('Insiders') }}</a>
         <a href="{{ root }}owners.html" {% if page == 'owners' %}aria-current="page"{% endif %}>{{ _('Shareholders') }}</a>
         <a href="{{ root }}how.html" {% if page == 'how' %}aria-current="page"{% endif %}>{{ _('How it works') }}</a>
         <a href="{{ root }}glossary.html" {% if page == 'glossary' %}aria-current="page"{% endif %}>{{ _('Glossary') }}</a>
@@ -56,6 +58,7 @@
   <form class="jump" role="search" action="{{ root }}screener.html" onsubmit="if (this.dataset.ready) return false; this.action += '#q=' + encodeURIComponent(this.q.value) + '&tier=all'; this.q.disabled = true;">
     <label class="sr-only" for="jump-q">{{ _('Find a stock') }}</label>
     <input id="jump-q" name="q" type="search" placeholder="{{ _('Find a stock') }}" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="jump-list" aria-autocomplete="list">
+    <kbd class="jump-kbd" aria-hidden="true" title="{{ _('Press / to search') }}">/</kbd>
     <ul class="jump-list" id="jump-list" role="listbox" hidden></ul>
   </form>
   {% set st = ctx.run.get('status', 'unknown') %}
@@ -75,13 +78,30 @@
     <a href="{{ root }}feed.xml">{{ _('RSS / Atom') }}</a>
     <span aria-hidden="true">·</span>
     <a href="{{ root }}calendar.ics">{{ _('Calendar (.ics)') }}</a>
+    <span aria-hidden="true">·</span>
+    <button type="button" class="link-btn" id="cookie-settings-btn">{{ _('Cookie settings') }}</button>
   </p>
   {% block footer_extra %}{% endblock %}
 </footer>
+<aside class="cookie-banner" id="cookie-banner" role="dialog" aria-labelledby="cookie-title" aria-describedby="cookie-desc" hidden>
+  <div class="cookie-banner-inner">
+    <div class="cookie-copy">
+      <h2 id="cookie-title">{{ _('Cookies & preferences') }}</h2>
+      <p id="cookie-desc">{{ _('cookie_banner_body') }}</p>
+    </div>
+    <div class="cookie-actions">
+      <button type="button" class="btn btn-ghost" id="cookie-reject">{{ _('Essential only') }}</button>
+      <button type="button" class="btn" id="cookie-accept">{{ _('Accept preferences') }}</button>
+    </div>
+  </div>
+</aside>
+<div class="uc-toast" id="uc-toast" role="status" aria-live="polite" hidden></div>
+<script src="{{ assets }}static/js/cookies.js?v={{ ctx.day }}" defer></script>
 <script src="{{ assets }}static/js/theme.js?v={{ ctx.day }}" defer></script>
+<script src="{{ assets }}static/js/watchlist.js?v={{ ctx.day }}" defer></script>
 <script src="{{ assets }}static/js/terms.js?v={{ ctx.day }}" defer></script>
 <script src="{{ assets }}static/js/search.js?v={{ ctx.day }}" defer></script>
-<script>window.UC_SEARCH = {{ {'url': assets ~ 'data/search.json?v=' ~ ctx.day, 'stockBase': root ~ 'stock/', 'logoBase': assets ~ 'logos/', 'none': _('No stock found'), 'all': _('All results in the screener')}|tojson }};</script>
+<script>window.UC_SEARCH = {{ {'url': assets ~ 'data/search.json?v=' ~ ctx.day, 'stockBase': root ~ 'stock/', 'logoBase': assets ~ 'logos/', 'none': _('No stock found'), 'all': _('All results in the screener')}|tojson }};window.UC_WATCHLIST = {{ {'watch': _('Watch'), 'watching': _('Watching'), 'exDiv': _('Ex-div'), 'needCookies': _('cookie_watchlist_hint'), 'enableCookies': _('Accept preferences')}|tojson }};</script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

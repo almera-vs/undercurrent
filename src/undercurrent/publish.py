@@ -272,6 +272,10 @@ class SiteContext:
     financials: dict[str, dict[str, Any]] = field(default_factory=dict)
     # insider activity history per ISIN (insider_history.by_isin)
     insiders: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # historical news headlines per ISIN (news_timeline.by_isin)
+    news_by_isin: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # cross-market insider activity hub (insider_history.hub)
+    insiders_hub: dict[str, Any] | None = None
 
 
 def headline_horizon(key: str, by_key_h: dict[tuple[str, int], dict[str, Any]]) -> int:
@@ -431,10 +435,12 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
     )
 
     stats_rows = stats_df.to_dicts()
+    sig_sparks = _paths_spark_map(paths_df)
     by_h: dict[int, list[dict[str, Any]]] = {h: [] for h in HORIZONS}
     for r in stats_rows:
         r["label"] = label_for(r["signal_key"])
         r["basis"] = i18n.BASIS_LABELS["en"].get(r["signal_key"].split(":")[0], "")
+        r["spark"] = sig_sparks.get(r["signal_key"], "")
         by_h[int(r["horizon"])].append(r)
     for h, rows in by_h.items():
         rows.sort(
@@ -635,6 +641,8 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
     _attach_owner_event_slugs(owners_ctx, with_pages)
     financials_ctx = _financials_by_isin(data_dir, work, day)
     insiders_ctx = _insiders_by_isin(reports, day, with_pages)
+    news_by_isin_ctx = _news_by_isin(data_dir, day)
+    insiders_hub_ctx = _insiders_hub(reports, day, stock_meta, with_pages)
 
     runs_df = lake.read_state(data_dir, "runs")
     runs = runs_df.sort("started_at", descending=True).to_dicts() if runs_df is not None else []
@@ -736,11 +744,13 @@ def gather(work: Path, data_dir: Path, day: date, site_url: str = DEFAULT_SITE_U
         movers=movers_ctx,
         financials=financials_ctx,
         insiders=insiders_ctx,
+        news_by_isin=news_by_isin_ctx,
+        insiders_hub=insiders_hub_ctx,
     )
 
 
 def _attach_pick_slugs(pick_ctx: dict[str, Any] | None, slugs: dict[str, str]) -> None:
-    """Attach stock page slugs to the pick hero, top-10, and basket rows."""
+    """Attach stock page slugs to the pick hero, top-10, basket, and weekly diff rows."""
     if not pick_ctx:
         return
     if pick_ctx.get("pick"):
@@ -748,9 +758,14 @@ def _attach_pick_slugs(pick_ctx: dict[str, Any] | None, slugs: dict[str, str]) -
     for row in pick_ctx.get("top") or []:
         row["slug"] = slugs.get(row.get("isin") or "")
     basket = pick_ctx.get("basket")
-    if basket and basket.get("rows"):
-        for row in basket["rows"]:
+    if basket:
+        for row in basket.get("rows") or []:
             row["slug"] = slugs.get(row.get("isin") or "")
+        diff = basket.get("diff")
+        if diff:
+            for key in ("added", "removed"):
+                for row in diff.get(key) or []:
+                    row["slug"] = slugs.get(row.get("isin") or "")
 
 
 def _attach_owner_event_slugs(owners_ctx: dict[str, Any] | None, with_pages: set[str]) -> None:
@@ -851,6 +866,57 @@ def _insiders_by_isin(
         return {}
 
 
+def _insiders_hub(
+    reports: pl.DataFrame,
+    day: date,
+    stock_meta: dict[str, dict[str, Any]],
+    with_pages: set[str],
+) -> dict[str, Any] | None:
+    """Cross-market insider hub data (``insider_history.hub``), None if unavailable."""
+    try:
+        mod = importlib.import_module("undercurrent.insider_history")
+    except ImportError:
+        return None
+    try:
+        hub_fn = getattr(mod, "hub", None)
+        if not callable(hub_fn):
+            return None
+        res = hub_fn(reports, day, stock_meta, with_pages=with_pages)
+        return cast(dict[str, Any], res) if isinstance(res, dict) else None
+    except Exception as exc:
+        log.warning("insiders hub not built: %s: %s", type(exc).__name__, exc)
+        return None
+
+
+def _news_by_isin(data_dir: Path, day: date) -> dict[str, list[dict[str, Any]]]:
+    """Per-stock historical news (``news_timeline.by_isin``), empty if unavailable."""
+    try:
+        mod = importlib.import_module("undercurrent.news_timeline")
+    except ImportError:
+        return {}
+    try:
+        by_isin_fn = getattr(mod, "by_isin", None)
+        if not callable(by_isin_fn):
+            return {}
+        res = by_isin_fn(data_dir, day)
+        return cast(dict[str, list[dict[str, Any]]], res) if isinstance(res, dict) else {}
+    except Exception as exc:
+        log.warning("per-stock news not built: %s: %s", type(exc).__name__, exc)
+        return {}
+
+
+def _paths_spark_map(paths_df: pl.DataFrame) -> dict[str, str]:
+    """Inline CAR-path sparkline SVG per ``signal_key``."""
+    if paths_df.is_empty() or "signal_key" not in paths_df.columns:
+        return {}
+    out: dict[str, str] = {}
+    for (sig_key,), g in paths_df.sort(["signal_key", "day"]).group_by(
+        ["signal_key"], maintain_order=True
+    ):
+        out[str(sig_key)] = pages.car_spark_svg(g.to_dicts())
+    return out
+
+
 def _movers(work: Path, data_dir: Path, day: date, slugs: dict[str, str]) -> list[dict[str, Any]]:
     """Today's big movers with their news timeline. Empty without the state.
 
@@ -925,8 +991,13 @@ def _setup_rows(
     path = work / "gold" / "setup_stats.parquet"
     if not path.exists():
         return {}, {}
+    paths_path = work / "gold" / "setup_paths.parquet"
+    sparks = _paths_spark_map(pl.read_parquet(paths_path)) if paths_path.exists() else {}
+    setup_to_preset = {f"setup:{k}": p for p, k in setups.PRESET_SETUP.items()}
     by_h: dict[int, list[dict[str, Any]]] = {}
     for r in pl.read_parquet(path).to_dicts():
+        r["spark"] = sparks.get(r["signal_key"], "")
+        r["preset_key"] = setup_to_preset.get(r["signal_key"])
         by_h.setdefault(int(r["horizon"]), []).append(r)
     for rows in by_h.values():
         rows.sort(key=lambda r: (VERDICT_ORDER.get(r["verdict"], 9), -(r["n"] or 0)))
@@ -1120,6 +1191,11 @@ def _pick_context(
     ctx: dict[str, Any] = {"summary": summary, "model": model, "ready": scores.height > 0}
     for m in model:
         m["kind"] = pages.FEATURE_KINDS.get(m["feature"], "count")
+    ab_path = gold / "pick_ablation.parquet"
+    if ab_path.exists():
+        ab_df = pl.read_parquet(ab_path)
+        if not ab_df.is_empty():
+            ctx["ablation"] = ab_df.to_dicts()
     ctx["live"] = live.sort("week", descending=True).to_dicts()
     live_total = live["net"].drop_nans().drop_nulls()
     ctx["live_total"] = float((1 + live_total).product() - 1) if live_total.len() else None
@@ -1137,6 +1213,50 @@ def _pick_context(
     )
     from undercurrent import basket
 
+    basket_diff: dict[str, Any] | None = None
+    bw_path = gold / "pick_basket_weights.parquet"
+    if bw_path.exists():
+        bw = pl.read_parquet(bw_path)
+        if not bw.is_empty() and {"day", "isin", "ticker"}.issubset(bw.columns):
+            bw_days = sorted(bw["day"].drop_nulls().unique().to_list())
+            if len(bw_days) >= 2:
+                prev_day, curr_day = bw_days[-2], bw_days[-1]
+                prev_rows = {
+                    str(r["isin"]): r
+                    for r in bw.filter(pl.col("day") == prev_day).iter_rows(named=True)
+                }
+                curr_rows = {
+                    str(r["isin"]): r
+                    for r in bw.filter(pl.col("day") == curr_day).iter_rows(named=True)
+                }
+                prev_set, curr_set = set(prev_rows), set(curr_rows)
+
+                def _diff_item(isin_val: str, row_d: dict[str, Any]) -> dict[str, Any]:
+                    tkr = str(row_d.get("ticker") or isin_val)
+                    return {
+                        "isin": isin_val,
+                        "ticker": tkr,
+                        "name": names.get(isin_val, tkr),
+                        "slug": None,
+                    }
+
+                basket_diff = {
+                    "prev_week": prev_day,
+                    "added": [
+                        _diff_item(i, curr_rows[i])
+                        for i in sorted(
+                            curr_set - prev_set, key=lambda k: str(curr_rows[k].get("ticker") or k)
+                        )
+                    ],
+                    "removed": [
+                        _diff_item(i, prev_rows[i])
+                        for i in sorted(
+                            prev_set - curr_set, key=lambda k: str(prev_rows[k].get("ticker") or k)
+                        )
+                    ],
+                    "kept_n": len(curr_set & prev_set),
+                }
+
     ctx["basket"] = {
         "rows": brows,
         "invested": invested,
@@ -1148,6 +1268,7 @@ def _pick_context(
         if blive is not None and blive.len()
         else None,
         "live_weeks": blive.len() if blive is not None else 0,
+        "diff": basket_diff,
     }
     bpath_bt = gold / "pick_basket_backtest.parquet"
     bbt = pl.read_parquet(bpath_bt) if bpath_bt.exists() else pl.DataFrame()
@@ -1721,6 +1842,8 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
     written: list[Path] = []
     _ = i18n.tr(lang)
 
+    base_path = _site_base_path(ctx.site_url)
+
     def write(name: str, template: str, depth: int = 0, **kw: Any) -> None:
         to_lang_root = "../" * depth
         to_site_root = to_lang_root + up
@@ -1732,6 +1855,7 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
             "ctx": ctx,
             "root": to_lang_root,
             "assets": to_site_root,
+            "base_path": base_path,
             "other_lang_url": other,
             "other_lang": other_code,
             "canonical_url": canon,
@@ -1777,10 +1901,12 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
                 kinds=kinds,
                 cal=(ctx.calendar or {}).get("by_isin", {}).get(st["isin"], []),
                 own=(ctx.owners or {}).get("by_isin", {}).get(st["isin"], []),
+                free_float=(ctx.owners or {}).get("free_float_by_isin", {}).get(st["isin"]),
                 fin=ctx.financials.get(st["isin"]),
                 peers=peers_map.get(st["isin"], []),
                 div_hist=(ctx.calendar or {}).get("history_by_isin", {}).get(st["isin"], []),
                 insiders=ctx.insiders.get(st["isin"]),
+                stock_news=ctx.news_by_isin.get(st["isin"], []),
                 json_ld=feeds.stock_json_ld(ctx.site_url, lang, st, stock_url, stock_desc),
             )
     for h in ctx.stats:
@@ -1797,6 +1923,8 @@ def _render_lang(ctx: SiteContext, out: Path, lang: str) -> list[Path]:
     write("how.html", "how.html", page="how")
     write("pick.html", "pick.html", page="pick")
     write("calendar.html", "calendar.html", page="calendar")
+    write("dividends.html", "dividends.html", page="dividends")
+    write("insiders.html", "insiders.html", page="insiders")
     write("owners.html", "owners.html", page="owners")
     for e in ctx.events:
         event_rel = f"event/{e['slug']}.html"
@@ -1849,6 +1977,7 @@ def render_site(ctx: SiteContext, out: Path) -> list[Path]:
             page="not_found",
             root=base_path,
             assets=base_path,
+            base_path=base_path,
             other_lang="en",
             other_lang_url=f"{base_path}en/index.html",
         ),

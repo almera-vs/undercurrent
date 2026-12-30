@@ -92,7 +92,16 @@
   input.addEventListener('keydown', function (e) {
     if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
-    else if (e.key === 'Escape') { close(); }
+    else if (e.key === 'Escape') { close(); input.blur(); }
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+    var el = document.activeElement;
+    var tag = el && el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (el && el.isContentEditable)) return;
+    e.preventDefault();
+    input.focus();
+    input.select();
   });
   form.addEventListener('submit', function (e) {
     if (!form.dataset.ready) return;  // the inline handler opens the screener

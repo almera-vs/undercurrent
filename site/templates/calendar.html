@@ -33,12 +33,21 @@
     <button type="button" data-filter="{{ f }}" aria-pressed="{{ 'true' if f == 'all' else 'false' }}">{{ _(name) }} <span class="mono">{{ cnt }}</span></button>
     {% endfor %}
   </div>
+  <div class="hub-controls">
+    <label class="grow">{{ _('Search') }}
+      <input type="search" id="cal-q" autocomplete="off" placeholder="{{ _('Ticker or company') }}">
+    </label>
+    <label>{{ _('Min div. yield (%)') }}
+      <input type="number" id="cal-min-yield" min="0" step="0.5" placeholder="—">
+    </label>
+    <button type="button" class="btn btn-ghost watch-filter-btn" id="cal-watch" aria-pressed="false">★ {{ _('Watchlist') }} <span class="mono">(<span data-watch-count>0</span>)</span></button>
+  </div>
   {% for d in c.days %}
   <div class="cal-day" data-day>
     <h3>{{ d.date|longdate }}</h3>
     <ul class="cal-list">
       {% for e in d.entries %}
-      <li data-type="{{ 'div' if e.kind in ('ex', 'pay') else 'results' if e.kind == 'results' else 'meeting' }}">
+      <li data-type="{{ 'div' if e.kind in ('ex', 'pay') else 'results' if e.kind == 'results' else 'meeting' }}" data-isin="{{ e.stock.isin }}" data-q="{{ (e.stock.ticker ~ ' ' ~ (e.stock.name or ''))|lower }}" data-yield="{{ (e.div['yield'] * 100)|round(2) if e.kind in ('ex', 'pay') and e.div['yield'] else '' }}">
         {{ kind_chip(e.kind) }}
         {{ sym(e.stock) }}
         <span class="cal-what">
@@ -67,7 +76,7 @@
       <thead><tr><th>{{ _('Stock') }}</th><th class="r">{{ _('Per share') }}</th><th class="r">{{ term('dy', _('Yield')) }}</th><th class="r">{{ term('ex_date', _('Ex-date')) }}</th><th class="r">{{ _('Paid') }}</th></tr></thead>
       <tbody>
       {% for v in c.dividends %}
-      <tr>
+      <tr data-div-row data-isin="{{ v.stock.isin }}" data-q="{{ (v.stock.ticker ~ ' ' ~ (v.stock.name or ''))|lower }}" data-yield="{{ (v['yield'] * 100)|round(2) if v['yield'] else '' }}">
         <td>{{ sym(v.stock) }} {{ stage(v.stage) }}</td>
         <td class="r mono">{% if v.dps %}{{ v.dps|decimal(2) }}{% if v.currency != 'PLN' %} {{ v.currency }}{% endif %}{% else %}—{% endif %}</td>
         <td class="r mono">{{ v['yield']|share if v['yield'] else '—' }}</td>
@@ -101,25 +110,65 @@
 {% endblock %}
 {% block scripts %}
 <script>
-/* Filter the agenda by kind; a day with nothing left is hidden. Without JS all is shown. */
+/* Filter the agenda by kind, ticker/name, min yield, and watchlist. */
 (function () {
   var buttons = document.querySelectorAll('.filters button');
   var days = document.querySelectorAll('[data-day]');
+  var divRows = document.querySelectorAll('tr[data-div-row]');
+  var qIn = document.getElementById('cal-q');
+  var yIn = document.getElementById('cal-min-yield');
+  var watchBtn = document.getElementById('cal-watch');
+  var activeKind = 'all';
+  var watchOnly = false;
+
+  function apply() {
+    var q = qIn ? qIn.value.trim().toLowerCase() : '';
+    var minY = yIn && yIn.value !== '' ? Number(yIn.value.replace(',', '.')) : null;
+    if (minY !== null && !isFinite(minY)) minY = null;
+    var wl = window.UCWatchlist;
+
+    days.forEach(function (d) {
+      var any = false;
+      d.querySelectorAll('li[data-type]').forEach(function (li) {
+        var tp = li.getAttribute('data-type');
+        var yVal = li.dataset.yield !== '' ? Number(li.dataset.yield) : null;
+        var show = (activeKind === 'all' || tp === activeKind)
+          && (!q || (li.dataset.q || '').indexOf(q) !== -1)
+          && (minY === null || (tp === 'div' && yVal !== null && yVal >= minY))
+          && (!watchOnly || (wl && wl.has(li.dataset.isin)));
+        li.hidden = !show;
+        any = any || show;
+      });
+      d.hidden = !any;
+    });
+
+    divRows.forEach(function (tr) {
+      var yVal = tr.dataset.yield !== '' ? Number(tr.dataset.yield) : null;
+      var show = (!q || (tr.dataset.q || '').indexOf(q) !== -1)
+        && (minY === null || (yVal !== null && yVal >= minY))
+        && (!watchOnly || (wl && wl.has(tr.dataset.isin)));
+      tr.hidden = !show;
+    });
+  }
+
   buttons.forEach(function (b) {
     b.addEventListener('click', function () {
-      var f = b.getAttribute('data-filter');
+      activeKind = b.getAttribute('data-filter') || 'all';
       buttons.forEach(function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
-      days.forEach(function (d) {
-        var any = false;
-        d.querySelectorAll('li[data-type]').forEach(function (li) {
-          var show = f === 'all' || li.getAttribute('data-type') === f;
-          li.hidden = !show;
-          any = any || show;
-        });
-        d.hidden = !any;
-      });
+      apply();
     });
   });
+  if (qIn) qIn.addEventListener('input', apply);
+  if (yIn) yIn.addEventListener('input', apply);
+  if (watchBtn) {
+    watchBtn.addEventListener('click', function () {
+      watchOnly = !watchOnly;
+      watchBtn.setAttribute('aria-pressed', String(watchOnly));
+      watchBtn.classList.toggle('is-active', watchOnly);
+      apply();
+    });
+  }
+  window.addEventListener('uc-watchlist-change', function () { if (watchOnly) apply(); });
 })();
 </script>
 {% endblock %}
