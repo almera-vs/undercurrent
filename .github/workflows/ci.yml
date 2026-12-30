@@ -31,6 +31,56 @@ jobs:
       - name: pytest
         run: uv run pytest -q
 
+  blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: install clang and lld
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-v0.0.28-${{ runner.os }}-${{ hashFiles('blood/package.lock') }}
+          restore-keys: |
+            blood-v0.0.28-${{ runner.os }}-
+      - name: install Blood v0.0.28
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL https://blood-lang.org/install.sh | sh
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          if ! "$HOME/.blood/bin/blood" --version | grep -q "0.0.28"; then
+            "$HOME/.blood/bin/blood" toolchain install 0.0.28
+            "$HOME/.blood/bin/blood" toolchain default 0.0.28
+          fi
+          "$HOME/.blood/bin/blood" --version
+      - name: check, lint, and test Blood workspace
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood --frozen check uc_audit uc_quant uc_verify
+          blood --frozen lint uc_audit uc_quant uc_verify
+          blood --frozen test uc_audit uc_quant uc_verify
+      - name: build uc-audit and libuc_quant.so
+        working-directory: blood
+        run: |
+          mkdir -p build
+          blood --frozen build --release uc_audit.main -o build/uc-audit
+          blood --frozen build --release uc_quant --emit cdylib -o build/libuc_quant.so
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --locked --all-groups
+      - name: Blood Python integration & parity tests
+        env:
+          UNDERCURRENT_QUANT_LIB: ${{ github.workspace }}/blood/build/libuc_quant.so
+          UNDERCURRENT_AUDIT_BIN: ${{ github.workspace }}/blood/build/uc-audit
+        run: uv run pytest tests/unit/test_blood_integration.py -v
+
   # Runs the dbt models + data tests (incl. the 35% jump gate) against the real lake.
   data-checks:
     runs-on: ubuntu-latest

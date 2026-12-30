@@ -1,0 +1,13 @@
+Package {
+    name: "uc_quant"
+    caps: [.Scheduler]
+    test_caps: [.Scheduler, .Random, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "uc_garch_fit_filter",
+            "uc_ewma_filter",
+            "uc_kalman_run",
+            "uc_bootstrap_ci"
+        ]
+    }
+}

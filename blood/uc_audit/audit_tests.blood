@@ -1,0 +1,355 @@
+namespace uc_audit
+
+priv fn write_file_mem(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn seed_valid_site(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/static")?
+    std.sys.Fs.make_dir_all("$root/stock")?
+    std.sys.Fs.make_dir_all("$root/data")?
+    std.sys.Fs.make_dir_all("$root/en")?
+
+    let index_html = """
+        <!doctype html>
+        <html lang="pl">
+        <head>
+        <title>Undercurrent</title>
+        <meta name="description" content="GPW signals">
+        <link rel="stylesheet" href="static/style.css?v=2026-12-30">
+        <link rel="canonical" href="https://example.org/undercurrent/index.html">
+        </head>
+        <body>
+        <main id="main">
+        <a href="#main">Top</a>
+        <a href="owners.html#holder-nn">NN</a>
+        <a href="how.html#beta-tbsp">Beta</a>
+        <a href="screener.html#preset=cheap&tier=all">Screener</a>
+        <a href="reports.html#type=insider_tx">Reports</a>
+        <a href="stock/pko.html#fin">PKO</a>
+        <a href="en/">EN</a>
+        <script src="static/app.js?v=1"></script>
+        </main>
+        </body>
+        </html>
+        """
+    write_file_mem("$root/index.html", index_html)?
+
+    let owners_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>Owners</title>
+        <meta name="description" content="Major shareholders">
+        </head>
+        <body>
+        <div id="holder-nn">NN PTE</div>
+        </body>
+        </html>
+        """
+    write_file_mem("$root/owners.html", owners_html)?
+
+    let how_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>How</title>
+        <meta name="description" content="Methodology">
+        </head>
+        <body>
+        <section id="beta-tbsp">Beta</section>
+        </body>
+        </html>
+        """
+    write_file_mem("$root/how.html", how_html)?
+
+    let screener_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>Screener</title>
+        <meta name="description" content="Stock screener">
+        </head>
+        <body><main id="main"></main></body>
+        </html>
+        """
+    write_file_mem("$root/screener.html", screener_html)?
+
+    let reports_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>Reports</title>
+        <meta name="description" content="ESPI reports">
+        </head>
+        <body><main id="main"></main></body>
+        </html>
+        """
+    write_file_mem("$root/reports.html", reports_html)?
+
+    let pko_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>PKO</title>
+        <meta name="description" content="PKO BP">
+        <link rel="stylesheet" href="../static/style.css">
+        </head>
+        <body>
+        <section id="fin">Financials</section>
+        <a href="../owners.html#holder-nn">NN</a>
+        <a href="../index.html#main">Home</a>
+        </body>
+        </html>
+        """
+    write_file_mem("$root/stock/pko.html", pko_html)?
+
+    let en_index = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <title>Undercurrent EN</title>
+        <meta name="description" content="GPW signals EN">
+        </head>
+        <body><a href="../index.html">PL</a></body>
+        </html>
+        """
+    write_file_mem("$root/en/index.html", en_index)?
+
+    let not_found_html = """
+        <!doctype html>
+        <html>
+        <head>
+        <title>404</title>
+        <meta name="description" content="Not found">
+        <link rel="stylesheet" href="/undercurrent/static/style.css">
+        </head>
+        <body>
+        <a href="/undercurrent/index.html">Home</a>
+        <a href="/undercurrent/en/index.html">EN</a>
+        <a href="/undercurrent/">Root</a>
+        </body>
+        </html>
+        """
+    write_file_mem("$root/404.html", not_found_html)?
+
+    write_file_mem("$root/static/style.css", "body { color: #111; }\n")?
+    write_file_mem("$root/static/app.js", "console.log('ok');\n")?
+    write_file_mem("$root/robots.txt", "User-agent: *\nAllow: /\n")?
+    write_file_mem("$root/data/market.json", "{\"ok\":true,\"items\":[1,2,3],\"note\":\"NaN is text\"}")?
+    write_file_mem(
+        "$root/sitemap.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n<url><loc>https://example.org/undercurrent/index.html</loc></url>\n</urlset>\n",
+    )?
+    write_file_mem(
+        "$root/feed.xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>Undercurrent</title>\n</feed>\n",
+    )?
+    write_file_mem(
+        "$root/calendar.ics",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Undercurrent//PL\r\nEND:VCALENDAR\r\n",
+    )?
+}
+
+priv fn has_finding_code(findings: [Finding], code: str) -> bool {
+    for f in findings {
+        if f.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "valid mini-site passes with zero errors and warnings" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert report.ok
+        assert report.errors == 0
+        assert report.warnings == 0
+        assert report.html_files == 8
+        assert report.json_files == 1
+        assert report.xml_files == 2
+        assert report.ics_files == 1
+        let encoded = std.json.encode(report)
+        assert encoded.contains("\"ok\":true")
+        assert encoded.contains("\"errors\":0")
+    }
+}
+
+test "broken internal link caught as broken_link" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        let bad = "<!doctype html><html><head><title>X</title><meta name=\"description\" content=\"X\"></head><body><a href=\"missing.html\">Bad</a></body></html>"
+        write_file_mem("/site/index.html", bad)?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert report.errors >= 1
+        assert has_finding_code(report.findings, "broken_link")
+    }
+}
+
+test "broken anchor caught while valid holder anchor and SPA hash pass" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        let bad = """
+            <!doctype html>
+            <html>
+            <head><title>T</title><meta name="description" content="D"></head>
+            <body>
+            <main id="main">
+            <a href="owners.html#holder-nn">Valid Holder</a>
+            <a href="screener.html#preset=cheap">SPA Screener</a>
+            <a href="reports.html#type=insider_tx">SPA Reports</a>
+            <a href="how.html#nonexistent">Bad Anchor</a>
+            </main>
+            </body>
+            </html>
+            """
+        write_file_mem("/site/index.html", bad)?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert report.errors == 1
+        assert has_finding_code(report.findings, "broken_anchor")
+    }
+}
+
+test "external Google Fonts and script caught as external_asset" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        let bad = """
+            <!doctype html>
+            <html>
+            <head>
+            <title>T</title>
+            <meta name="description" content="D">
+            <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">
+            <script src="https://cdn.example.org/track.js"></script>
+            </head>
+            <body><main id="main"><p>hi</p></main></body>
+            </html>
+            """
+        write_file_mem("/site/index.html", bad)?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert report.errors == 2
+        let ext_count: u64 = 0
+        for f in report.findings {
+            if f.code == "external_asset" {
+                ext_count += 1
+            }
+        }
+        assert ext_count == 2
+    }
+}
+
+test "invalid JSON and bare NaN caught" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        write_file_mem("/site/data/nan.json", "{\"x\": NaN}")?
+        write_file_mem("/site/data/bad.json", "{\"x\": [1, 2,]}")?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert has_finding_code(report.findings, "json_nonfinite")
+        assert has_finding_code(report.findings, "json_invalid")
+    }
+}
+
+test "bad ics bare LF and overlong UTF-8 line caught" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        write_file_mem("/site/calendar.ics", "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR\n")?
+        let report_lf = audit_site("/site", "/undercurrent/")?
+        assert !report_lf.ok
+        assert has_finding_code(report_lf.findings, "ics_crlf")
+
+        // 76 bytes of ASCII in DESCRIPTION line (> 75 UTF-8 byte RFC 5545 limit)
+        let long_line = "DESCRIPTION:0123456789012345678901234567890123456789012345678901234567890123"
+        assert long_line.len() == 76
+        write_file_mem("/site/calendar.ics", "BEGIN:VCALENDAR\r\n$long_line\r\nEND:VCALENDAR\r\n")?
+        let report_len = audit_site("/site", "/undercurrent/")?
+        assert !report_len.ok
+        assert has_finding_code(report_len.findings, "ics_line_len")
+    }
+}
+
+test "sitemap listing 404.html caught" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        write_file_mem(
+            "/site/sitemap.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n<url><loc>https://example.org/undercurrent/404.html</loc></url>\n</urlset>\n",
+        )?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert has_finding_code(report.findings, "sitemap_404")
+    }
+}
+
+test "missing required root file caught" {
+    provide { std.sys.MemFs } {
+        seed_valid_site("/site")?
+        std.sys.Fs.remove("/site/robots.txt")?
+        let report = audit_site("/site", "/undercurrent/")?
+        assert !report.ok
+        assert has_finding_code(report.findings, "missing_required_file")
+    }
+}
+
+test "cli arg parser accepts flags in any order and rejects bad flags" {
+    let r1 = parse_args(["_site", "--json", "--base-path", "/demo/"])
+    assert r1 is .Ok(a) && a.site_dir == "_site" && a.json && a.base_path == "/demo/"
+    let r2 = parse_args(["--base-path=/x/", "_site"])
+    assert r2 is .Ok(b) && b.site_dir == "_site" && !b.json && b.base_path == "/x/"
+    let r3 = parse_args(["--unknown", "_site"])
+    assert r3 is .Err(_)
+    let r4 = parse_args([])
+    assert r4 is .Err(_)
+}
+
+test "resolve_rel_path strips query, fragment, and normalizes dot segments" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let dir_depth = random.uint_span(0, 3)
+    let dirs = ["stock", "event", "en", "nested"]
+    let from_parts: Vec<str> = []
+    for _ in 0..dir_depth {
+        let idx = random.pick(dirs.len())
+        from_parts.push(dirs[idx].clone())
+    }
+    from_parts.push("page.html")
+    let from_file = std.text.join(from_parts, "/")
+
+    let up_count = random.uint_span(0, 4)
+    let target = ""
+    for _ in 0..up_count {
+        target.push("../")
+    }
+    target.push("./owners.html?v=123#holder-nn")
+
+    let resolved = resolve_rel_path(from_file, target)
+    assert !resolved.starts_with("/")
+    assert !resolved.contains("?")
+    assert !resolved.contains("#")
+    assert !resolved.contains("/./")
+    assert !resolved.contains("/../")
+    assert resolved.ends_with("owners.html")
+}
+
+test "audit_ics line length invariant holds for arbitrary ASCII lengths" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let payload_len = random.uint_span(0, 110)
+    let prefix = "SUMMARY:"
+    let line = prefix
+    for _ in 0..payload_len {
+        let b: u8 = 'a' + random.uint_span(0, 25).to_u8()
+        let buf: [u8; 1] = [b]
+        let ch = std.text.from_utf8_slice(buf) ?? "a"
+        line.push(ch)
+    }
+    let ics = "BEGIN:VCALENDAR\r\n$line\r\nEND:VCALENDAR\r\n"
+    let findings = audit_ics("calendar.ics", ics)
+    let has_len_err = has_finding_code(findings, "ics_line_len")
+    assert has_len_err == (line.len() > 75)
+    assert !has_finding_code(findings, "ics_crlf")
+    assert !has_finding_code(findings, "ics_structure")
+}

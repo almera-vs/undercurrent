@@ -22,3 +22,7 @@ dbt/dbt_packages/
 .work/
 dbt/.user.yml
 _site/
+blood/build/
+*.so
+*.dylib
+*.dll

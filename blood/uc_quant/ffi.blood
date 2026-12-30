@@ -1,0 +1,143 @@
+namespace uc_quant
+
+/// C ABI wrapper for per-stock GARCH(1,1) / GARCH-X fit and filter.
+///
+/// Validates all slice lengths and range bounds before calling the kernel so
+/// invalid caller buffers return `-1` without trapping.
+/// On success writes `[fitted (1.0/0.0), alpha, beta, target, weight, rv_scale]`
+/// into `out_params[0..6]`, writes `filter_hi - lo` variance forecasts into
+/// `out_h`, and returns `0`.
+@export("uc_garch_fit_filter")
+pub fn uc_garch_fit_filter(
+    ret: [f64],
+    seg: [i64],
+    rv: [f64],
+    has_rv: i32,
+    lo: u64,
+    hi: u64,
+    filter_hi: u64,
+    floor: f64,
+    mut out_h: [f64],
+    mut out_params: [f64],
+) -> i32 {
+    if ret.len() != seg.len() { return -1 }
+    if lo > hi || lo > filter_hi || hi > ret.len() || filter_hi > ret.len() { return -1 }
+    let use_rv = has_rv != 0
+    if use_rv && rv.len() != ret.len() { return -1 }
+    let span = filter_hi - lo
+    if out_h.len() < span || out_params.len() < 6 { return -1 }
+    if !std.f64.is_finite(floor) || floor < 0.0 { return -1 }
+
+    let fit = fit_garch_stock(ret, seg, rv, use_rv, lo, hi, floor)
+    garch_filter_stock(ret, seg, rv, use_rv, fit, lo, filter_hi, floor, mut out_h)
+    out_params[0] = if fit.fitted { 1.0 } else { 0.0 }
+    out_params[1] = fit.alpha
+    out_params[2] = fit.beta
+    out_params[3] = fit.target
+    out_params[4] = fit.weight
+    out_params[5] = fit.rv_scale
+    0
+}
+
+/// C ABI wrapper for per-stock RiskMetrics EWMA variance filter.
+///
+/// Returns `-1` on mismatched lengths or invalid `floor` without trapping,
+/// and `0` on success.
+@export("uc_ewma_filter")
+pub fn uc_ewma_filter(
+    ret: [f64],
+    seg: [i64],
+    floor: f64,
+    mut out_h: [f64],
+) -> i32 {
+    if ret.len() != seg.len() || out_h.len() < ret.len() { return -1 }
+    if !std.f64.is_finite(floor) || floor < 0.0 { return -1 }
+
+    ewma_filter_stock(ret, seg, floor, mut out_h)
+    0
+}
+
+/// C ABI wrapper for the per-stock 2-factor Kalman filter (WIG + TBSP).
+///
+/// Validates all input and output slice lengths and scalar parameters before
+/// invoking `kalman_filter_stock`. Writes the pooled predictive log-likelihood
+/// contribution to `ll_out` and returns `0`, or `-1` on invalid arguments.
+@export("uc_kalman_run")
+pub fn uc_kalman_run(
+    ret: [f64],
+    h_pred: [f64],
+    f0: [f64],
+    f1: [f64],
+    hf0: [f64],
+    hf1: [f64],
+    seg: [i64],
+    q: f64,
+    ratio: f64,
+    corr01: f64,
+    lo: u64,
+    hi: u64,
+    mut beta0_out: [f64],
+    mut beta1_out: [f64],
+    mut v_out: [f64],
+    mut s_out: [f64],
+    mut ll_out: f64,
+) -> i32 {
+    if lo > hi { return -1 }
+    if ret.len() < hi || h_pred.len() < hi || f0.len() < hi || f1.len() < hi { return -1 }
+    if hf0.len() < hi || hf1.len() < hi || seg.len() < hi { return -1 }
+    let span = hi - lo
+    if beta0_out.len() < span || beta1_out.len() < span { return -1 }
+    if v_out.len() < span || s_out.len() < span { return -1 }
+    if !std.f64.is_finite(q) || q < 0.0 { return -1 }
+    if !std.f64.is_finite(ratio) || ratio < 0.0 { return -1 }
+    if !std.f64.is_finite(corr01) { return -1 }
+
+    let ll = kalman_filter_stock(
+        ret, h_pred, f0, f1, hf0, hf1, seg,
+        q, ratio, corr01, lo, hi,
+        mut beta0_out, mut beta1_out, mut v_out, mut s_out,
+    )
+    ll_out = ll
+    0
+}
+
+/// C ABI wrapper for clustered percentile bootstrap CI with optional CGM
+/// two-way variance scaling.
+///
+/// Validates slice lengths, group code bounds, `draws > 0`, and
+/// `0.0 < alpha < 1.0` so invalid inputs return `-1` without trapping.
+/// On success writes `[mean, lo, hi]` into `out_stats[0..3]` and returns `0`.
+@export("uc_bootstrap_ci")
+pub fn uc_bootstrap_ci(
+    values: [f64],
+    g1: [i64],
+    n_g1: u64,
+    g2: [i64],
+    n_g2: u64,
+    use_g2: i32,
+    draws: u64,
+    alpha: f64,
+    seed: u64,
+    mut out_stats: [f64],
+) -> i32 {
+    if values.len() != g1.len() || out_stats.len() < 3 { return -1 }
+    if draws == 0 { return -1 }
+    if !(alpha > 0.0 && alpha < 1.0) { return -1 }
+    let use2 = use_g2 != 0
+    if use2 && g2.len() != values.len() { return -1 }
+
+    for i in 0..values.len() {
+        let c1 = g1[i]
+        if c1 < 0 || c1.to_u64() >= n_g1 { return -1 }
+        if use2 {
+            let c2 = g2[i]
+            if c2 < 0 || c2.to_u64() >= n_g2 { return -1 }
+        }
+    }
+
+    let ci = clustered_bootstrap_ci(values, g1, n_g1, g2, n_g2, use2, draws, alpha, seed)
+    out_stats[0] = ci.mean
+    out_stats[1] = ci.lo
+    out_stats[2] = ci.hi
+    0
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "uc_verify"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_caps: [.Clock, .Env, .Scheduler, .Stdio]
+}

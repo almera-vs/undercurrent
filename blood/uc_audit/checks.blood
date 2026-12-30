@@ -1,0 +1,896 @@
+namespace uc_audit
+
+/// A single static-site audit finding (`severity` is `"error"` or `"warn"`).
+@derive(std.Json, Eq, Show)
+pub struct Finding {
+    pub severity: str
+    pub code: str
+    pub file: str
+    pub detail: str
+}
+
+/// Extracted metadata and immediate findings from a single HTML file.
+pub struct HtmlInfo {
+    pub ids: Vec<str>
+    pub local_links: Vec<str>
+    pub findings: Vec<Finding>
+}
+
+/// Split result of a link target into its path (query & fragment stripped) and optional fragment.
+@derive(Eq, Show)
+pub struct LinkTarget {
+    pub path: str
+    pub fragment: Option<str>
+}
+
+@derive(Copy, Eq)
+priv enum Severity {
+    Error
+    Warn
+}
+
+@derive(Copy, Eq)
+priv enum FindingCode {
+    ExternalAsset
+    MissingTitle
+    MissingMetaDescription
+    JsonNonfinite
+    JsonInvalid
+    XmlInvalid
+    Sitemap404
+    IcsLineLen
+    IcsCrlf
+    IcsStructure
+}
+
+priv fn severity_str(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warn => "warn",
+    }
+}
+
+priv fn code_str(c: FindingCode) -> str {
+    match c {
+        .ExternalAsset => "external_asset",
+        .MissingTitle => "missing_title",
+        .MissingMetaDescription => "missing_meta_description",
+        .JsonNonfinite => "json_nonfinite",
+        .JsonInvalid => "json_invalid",
+        .XmlInvalid => "xml_invalid",
+        .Sitemap404 => "sitemap_404",
+        .IcsLineLen => "ics_line_len",
+        .IcsCrlf => "ics_crlf",
+        .IcsStructure => "ics_structure",
+    }
+}
+
+priv fn mk_finding(severity: Severity, code: FindingCode, file: str, detail: str) -> Finding {
+    Finding {
+        severity: severity_str(severity),
+        code: code_str(code),
+        file: file.clone(),
+        detail: detail.clone(),
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_tag_name_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == ':'
+}
+
+priv fn is_attr_name_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' || b == '.'
+}
+
+priv fn eq_icase_range(s: str, start: u64, end: u64, lower_lit: str) -> bool {
+    if end < start { return false }
+    let n = end - start
+    if n != lower_lit.len() { return false }
+    for i in 0..n {
+        if ascii_lower(s.byte(start + i)) != lower_lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_icase(s: str, start: u64, end: u64, lower_lit: str) -> bool {
+    if end < start { return false }
+    let m = lower_lit.len()
+    if end - start < m { return false }
+    for i in 0..m {
+        if ascii_lower(s.byte(start + i)) != lower_lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_icase(s: str, start: u64, end: u64, lower_lit: str) -> bool {
+    if end < start { return false }
+    let m = lower_lit.len()
+    if m == 0 { return true }
+    if end - start < m { return false }
+    let limit = end - m
+    loop (i: u64 = start) {
+        if i > limit { break false }
+        if starts_with_icase(s, i, end, lower_lit) { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn find_bytes_from(s: str, from: u64, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 { return .Some(from) }
+    if from > n || n - from < m { return .None }
+    let limit = n - m
+    loop (i: u64 = from) {
+        if i > limit { break .None }
+        let matched = loop (j: u64 = 0) {
+            if j >= m { break true }
+            if s.byte(i + j) != needle.byte(j) { break false }
+            continue(j + 1)
+        }
+        if matched { break .Some(i) }
+        continue(i + 1)
+    }
+}
+
+priv fn find_icase_from(s: str, from: u64, lower_needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = lower_needle.len()
+    if m == 0 { return .Some(from) }
+    if from > n || n - from < m { return .None }
+    let limit = n - m
+    loop (i: u64 = from) {
+        if i > limit { break .None }
+        if starts_with_icase(s, i, n, lower_needle) { break .Some(i) }
+        continue(i + 1)
+    }
+}
+
+priv fn trim_range_start(s: str, start: u64, end: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= end || !is_ascii_ws(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn trim_range_end(s: str, start: u64, end: u64) -> u64 {
+    loop (i: u64 = end) {
+        if i <= start || !is_ascii_ws(s.byte(i - 1)) { break i }
+        continue(i - 1)
+    }
+}
+
+priv fn is_external_scheme_or_proto(s: str, start: u64, end: u64) -> bool {
+    starts_with_icase(s, start, end, "http://")
+        || starts_with_icase(s, start, end, "https://")
+        || starts_with_icase(s, start, end, "//")
+}
+
+priv fn should_skip_local_link(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return true }
+    is_external_scheme_or_proto(s, start, end)
+        || starts_with_icase(s, start, end, "mailto:")
+        || starts_with_icase(s, start, end, "tel:")
+        || starts_with_icase(s, start, end, "javascript:")
+        || starts_with_icase(s, start, end, "data:")
+}
+
+priv fn is_external_link_tracker_host(s: str, start: u64, end: u64) -> bool {
+    contains_icase(s, start, end, "fonts.googleapis.com")
+        || contains_icase(s, start, end, "fonts.gstatic.com")
+        || contains_icase(s, start, end, "googletagmanager")
+        || contains_icase(s, start, end, "google-analytics")
+}
+
+priv fn rel_token_loads_asset(s: str, start: u64, end: u64) -> bool {
+    let n = end
+    loop (i: u64 = start) {
+        let ws = loop (k: u64 = i) {
+            if k >= n || !is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        if ws >= n { break false }
+        let tok_end = loop (k: u64 = ws) {
+            if k >= n || is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        if eq_icase_range(s, ws, tok_end, "stylesheet")
+            || eq_icase_range(s, ws, tok_end, "preconnect")
+            || eq_icase_range(s, ws, tok_end, "dns-prefetch")
+            || eq_icase_range(s, ws, tok_end, "preload")
+            || eq_icase_range(s, ws, tok_end, "prefetch")
+            || eq_icase_range(s, ws, tok_end, "modulepreload")
+            || eq_icase_range(s, ws, tok_end, "icon")
+            || eq_icase_range(s, ws, tok_end, "mask-icon")
+            || eq_icase_range(s, ws, tok_end, "apple-touch-icon")
+            || eq_icase_range(s, ws, tok_end, "manifest")
+        {
+            break true
+        }
+        continue(tok_end)
+    }
+}
+
+priv fn rel_is_metadata_only(s: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let n = end
+    let saw_any = false
+    loop (i: u64 = start, any: bool = saw_any) {
+        let ws = loop (k: u64 = i) {
+            if k >= n || !is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        if ws >= n { break any }
+        let tok_end = loop (k: u64 = ws) {
+            if k >= n || is_ascii_ws(s.byte(k)) { break k }
+            continue(k + 1)
+        }
+        let ok = eq_icase_range(s, ws, tok_end, "canonical")
+            || eq_icase_range(s, ws, tok_end, "alternate")
+            || eq_icase_range(s, ws, tok_end, "shortlink")
+            || eq_icase_range(s, ws, tok_end, "license")
+            || eq_icase_range(s, ws, tok_end, "author")
+            || eq_icase_range(s, ws, tok_end, "me")
+            || eq_icase_range(s, ws, tok_end, "prev")
+            || eq_icase_range(s, ws, tok_end, "next")
+            || eq_icase_range(s, ws, tok_end, "nofollow")
+            || eq_icase_range(s, ws, tok_end, "noopener")
+            || eq_icase_range(s, ws, tok_end, "noreferrer")
+        if !ok { break false }
+        continue(tok_end, true)
+    }
+}
+
+priv fn skip_raw_text_element(content: str, from: u64, close_tag_lower: str) -> u64 {
+    let n = content.len()
+    let m = close_tag_lower.len()
+    loop (i: u64 = from) {
+        if i >= n { break n }
+        if content.byte(i) == '<' && starts_with_icase(content, i, n, close_tag_lower) {
+            let after = i + m
+            if after >= n { break n }
+            let c = content.byte(after)
+            if c == '>' { break after + 1 }
+            if is_ascii_ws(c) {
+                let gt = loop (k: u64 = after) {
+                    if k >= n { break n }
+                    if content.byte(k) == '>' { break k + 1 }
+                    continue(k + 1)
+                }
+                break gt
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Split a link target into its path (with `?query` and `#fragment` stripped) and optional non-empty fragment.
+pub fn split_fragment(target: str) -> LinkTarget {
+    let n = target.len()
+    let hash_pos = loop (i: u64 = 0) {
+        if i >= n { break n }
+        if target.byte(i) == '#' { break i }
+        continue(i + 1)
+    }
+    let q_pos = loop (i: u64 = 0) {
+        if i >= hash_pos { break hash_pos }
+        if target.byte(i) == '?' { break i }
+        continue(i + 1)
+    }
+    let path_v: view str = target[0..q_pos]
+    let path_s = path_v.to_owned()
+    let frag: Option<str> = if hash_pos < n && hash_pos + 1 < n {
+        let fv: view str = target[hash_pos + 1..n]
+        .Some(fv.to_owned())
+    } else {
+        .None
+    }
+    LinkTarget { path: path_s, fragment: frag }
+}
+
+priv fn push_norm_segment(mut parts: Vec<str>, seg: view str) {
+    if seg.len() == 0 || seg == "." {
+        return
+    }
+    if seg == ".." {
+        if parts.len() > 0 {
+            parts.truncate(parts.len() - 1)
+        }
+        return
+    }
+    parts.push(seg.to_owned())
+}
+
+priv fn push_path_segments(mut parts: Vec<str>, p: str) {
+    let n = p.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let sep = loop (k: u64 = i) {
+            if k >= n || p.byte(k) == '/' { break k }
+            continue(k + 1)
+        }
+        if sep > i {
+            let seg: view str = p[i..sep]
+            push_norm_segment(mut parts, seg)
+        }
+        if sep >= n { break }
+        continue(sep + 1)
+    }
+}
+
+/// Resolve a relative (or root-leading `/`) link target from `from_file` into a normalized site-relative path.
+/// Query (`?...`) and fragment (`#...`) suffixes are stripped.
+pub fn resolve_rel_path(from_file: str, target: str) -> str {
+    let split = split_fragment(target)
+    let tp = split.path
+    if tp.len() == 0 {
+        let parts: Vec<str> = []
+        push_path_segments(mut parts, from_file)
+        return std.text.join(parts, "/")
+    }
+    let parts: Vec<str> = []
+    if tp.byte(0) == '/' {
+        push_path_segments(mut parts, tp)
+        return std.text.join(parts, "/")
+    }
+    // Seed with directory of `from_file`
+    let fn_len = from_file.len()
+    let last_slash = loop (i: u64 = fn_len) {
+        if i == 0 { break 0 }
+        if from_file.byte(i - 1) == '/' { break i }
+        continue(i - 1)
+    }
+    if last_slash > 0 {
+        let dir_v: view str = from_file[0..last_slash - 1]
+        push_path_segments(mut parts, dir_v.to_owned())
+    }
+    push_path_segments(mut parts, tp)
+    std.text.join(parts, "/")
+}
+
+/// Audit a single HTML file: collect DOM `id`s, local `href`/`src` links,
+/// enforce zero external script/link/iframe loads, and check `<title>` / `<meta name="description">`.
+pub fn audit_html(rel_path: str, content: str) -> HtmlInfo {
+    let ids: Vec<str> = []
+    let local_links: Vec<str> = []
+    let findings: Vec<Finding> = []
+    let n = content.len()
+
+    let has_doctype = false
+    let has_html_tag = false
+    let has_nonempty_title = false
+    let has_meta_desc = false
+
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if content.byte(i) != '<' {
+            continue(i + 1)
+        }
+        // HTML comment <!-- ... -->
+        if starts_with_icase(content, i, n, "<!--") {
+            let end_pos = find_bytes_from(content, i + 4, "-->")
+            if end_pos is .Some(ep) {
+                continue(ep + 3)
+            }
+            break
+        }
+        // Doctype / declaration / processing instruction <! ... > or <? ... >
+        if i + 1 < n && content.byte(i + 1) == '!' {
+            if starts_with_icase(content, i, n, "<!doctype") {
+                has_doctype = true
+            }
+            let gt = loop (k: u64 = i + 2) {
+                if k >= n { break n }
+                if content.byte(k) == '>' { break k + 1 }
+                continue(k + 1)
+            }
+            continue(gt)
+        }
+        if i + 1 < n && content.byte(i + 1) == '?' {
+            let gt = loop (k: u64 = i + 2) {
+                if k >= n { break n }
+                if content.byte(k) == '>' { break k + 1 }
+                continue(k + 1)
+            }
+            continue(gt)
+        }
+        // Closing tag </ ... >
+        if i + 1 < n && content.byte(i + 1) == '/' {
+            let gt = loop (k: u64 = i + 2) {
+                if k >= n { break n }
+                if content.byte(k) == '>' { break k + 1 }
+                continue(k + 1)
+            }
+            continue(gt)
+        }
+        // Opening tag <name ... >
+        let name_start = i + 1
+        if name_start >= n || !is_ascii_alpha(content.byte(name_start)) {
+            continue(i + 1)
+        }
+        let name_end = loop (k: u64 = name_start + 1) {
+            if k >= n || !is_tag_name_char(content.byte(k)) { break k }
+            continue(k + 1)
+        }
+        let is_html = eq_icase_range(content, name_start, name_end, "html")
+        let is_script = eq_icase_range(content, name_start, name_end, "script")
+        let is_style = eq_icase_range(content, name_start, name_end, "style")
+        let is_link = eq_icase_range(content, name_start, name_end, "link")
+        let is_iframe = eq_icase_range(content, name_start, name_end, "iframe")
+        let is_meta = eq_icase_range(content, name_start, name_end, "meta")
+        let is_title = eq_icase_range(content, name_start, name_end, "title")
+        if is_html {
+            has_html_tag = true
+        }
+
+        // Track per-tag attributes needed for cross-attribute checks (<link rel+href>, <meta name+content>)
+        let link_rel_start: u64 = 0
+        let link_rel_end: u64 = 0
+        let link_href_start: u64 = 0
+        let link_href_end: u64 = 0
+        let has_link_href = false
+        let meta_is_desc = false
+        let self_closing = false
+
+        let after_tag = loop (p: u64 = name_end) {
+            let q = loop (k: u64 = p) {
+                if k >= n || !is_ascii_ws(content.byte(k)) { break k }
+                continue(k + 1)
+            }
+            if q >= n { break n }
+            let ch = content.byte(q)
+            if ch == '>' { break q + 1 }
+            if ch == '/' && q + 1 < n && content.byte(q + 1) == '>' {
+                self_closing = true
+                break q + 2
+            }
+            if !is_attr_name_char(ch) {
+                continue(q + 1)
+            }
+            let a_start = q
+            let a_end = loop (k: u64 = q + 1) {
+                if k >= n || !is_attr_name_char(content.byte(k)) { break k }
+                continue(k + 1)
+            }
+            let eq_pos = loop (k: u64 = a_end) {
+                if k >= n || !is_ascii_ws(content.byte(k)) { break k }
+                continue(k + 1)
+            }
+            if eq_pos >= n || content.byte(eq_pos) != '=' {
+                continue(eq_pos)
+            }
+            let v_pos = loop (k: u64 = eq_pos + 1) {
+                if k >= n || !is_ascii_ws(content.byte(k)) { break k }
+                continue(k + 1)
+            }
+            if v_pos >= n { break n }
+            let v_first = content.byte(v_pos)
+            let v_start: u64 = 0
+            let v_end: u64 = 0
+            let next_p: u64 = 0
+            if v_first == '"' || v_first == '\'' {
+                let s0 = v_pos + 1
+                let e0 = loop (k: u64 = s0) {
+                    if k >= n || content.byte(k) == v_first { break k }
+                    continue(k + 1)
+                }
+                v_start = s0
+                v_end = e0
+                next_p = if e0 < n { e0 + 1 } else { n }
+            } else {
+                let e0 = loop (k: u64 = v_pos) {
+                    if k >= n { break k }
+                    let bc = content.byte(k)
+                    if is_ascii_ws(bc) || bc == '>' { break k }
+                    continue(k + 1)
+                }
+                v_start = v_pos
+                v_end = e0
+                next_p = e0
+            }
+
+            let tv_start = trim_range_start(content, v_start, v_end)
+            let tv_end = trim_range_end(content, tv_start, v_end)
+
+            if eq_icase_range(content, a_start, a_end, "id") {
+                if tv_end > tv_start {
+                    let id_v: view str = content[tv_start..tv_end]
+                    ids.push(id_v.to_owned())
+                }
+            } else if eq_icase_range(content, a_start, a_end, "href") {
+                if is_link {
+                    link_href_start = tv_start
+                    link_href_end = tv_end
+                    has_link_href = true
+                }
+                if !should_skip_local_link(content, tv_start, tv_end) {
+                    let lv: view str = content[tv_start..tv_end]
+                    local_links.push(lv.to_owned())
+                }
+            } else if eq_icase_range(content, a_start, a_end, "src") {
+                if (is_script || is_iframe) && is_external_scheme_or_proto(content, tv_start, tv_end) {
+                    let tag_v: view str = content[name_start..name_end]
+                    let url_v: view str = content[tv_start..tv_end]
+                    findings.push(mk_finding(.Error, .ExternalAsset, rel_path, "<${tag_v} src=\"${url_v}\"> loads external resource"))
+                }
+                if !should_skip_local_link(content, tv_start, tv_end) {
+                    let sv: view str = content[tv_start..tv_end]
+                    local_links.push(sv.to_owned())
+                }
+            } else if is_link && eq_icase_range(content, a_start, a_end, "rel") {
+                link_rel_start = tv_start
+                link_rel_end = tv_end
+            } else if is_meta && eq_icase_range(content, a_start, a_end, "name") {
+                if eq_icase_range(content, tv_start, tv_end, "description") {
+                    meta_is_desc = true
+                }
+            }
+            continue(next_p)
+        }
+
+        if is_meta && meta_is_desc {
+            has_meta_desc = true
+        }
+
+        if is_link && has_link_href && is_external_scheme_or_proto(content, link_href_start, link_href_end) {
+            let is_tracker = is_external_link_tracker_host(content, link_href_start, link_href_end)
+            let is_asset_rel = rel_token_loads_asset(content, link_rel_start, link_rel_end)
+            let is_meta_only = rel_is_metadata_only(content, link_rel_start, link_rel_end)
+            if is_tracker || (is_asset_rel && !is_meta_only) {
+                let url_v: view str = content[link_href_start..link_href_end]
+                findings.push(mk_finding(.Error, .ExternalAsset, rel_path, "<link href=\"${url_v}\"> loads external resource"))
+            }
+        }
+
+        if is_title && !self_closing {
+            let close_pos = find_icase_from(content, after_tag, "</title")
+            if close_pos is .Some(cp) {
+                let ts = trim_range_start(content, after_tag, cp)
+                let te = trim_range_end(content, ts, cp)
+                if te > ts {
+                    has_nonempty_title = true
+                }
+                let next_after = loop (k: u64 = cp + 7) {
+                    if k >= n { break n }
+                    if content.byte(k) == '>' { break k + 1 }
+                    continue(k + 1)
+                }
+                continue(next_after)
+            }
+        }
+
+        if is_script && !self_closing {
+            continue(skip_raw_text_element(content, after_tag, "</script"))
+        }
+        if is_style && !self_closing {
+            continue(skip_raw_text_element(content, after_tag, "</style"))
+        }
+        continue(after_tag)
+    }
+
+    let is_full_doc = has_doctype || has_html_tag || n >= 256
+    if is_full_doc {
+        if !has_nonempty_title {
+            findings.push(mk_finding(.Warn, .MissingTitle, rel_path, "missing or empty <title> element"))
+        }
+        if !has_meta_desc {
+            findings.push(mk_finding(.Warn, .MissingMetaDescription, rel_path, "missing <meta name=\"description\"> element"))
+        }
+    }
+
+    HtmlInfo { ids, local_links, findings }
+}
+
+priv fn starts_with_bytes(s: str, pos: u64, lit: str) -> bool {
+    let n = s.len()
+    let m = lit.len()
+    if pos > n || n - pos < m { return false }
+    for i in 0..m {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_bare_nonfinite(s: str, pos: u64) -> Option<str> {
+    let n = s.len()
+    // Ensure previous char is not an identifier char
+    if pos > 0 && is_ident_char(s.byte(pos - 1)) {
+        return .None
+    }
+    if starts_with_bytes(s, pos, "NaN") {
+        let after = pos + 3
+        if after >= n || !is_ident_char(s.byte(after)) {
+            return .Some("NaN")
+        }
+    }
+    if starts_with_bytes(s, pos, "Infinity") {
+        let after = pos + 8
+        if after >= n || !is_ident_char(s.byte(after)) {
+            return .Some("Infinity")
+        }
+    }
+    if starts_with_bytes(s, pos, "-Infinity") {
+        let after = pos + 9
+        if after >= n || !is_ident_char(s.byte(after)) {
+            return .Some("-Infinity")
+        }
+    }
+    .None
+}
+
+/// Validate JSON strictly using `std.json.Cursor` and reject bare `NaN`, `Infinity`, `-Infinity` outside strings.
+pub fn audit_json(rel_path: str, content: str) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let n = content.len()
+    // Pass 1: check for bare non-finite tokens outside JSON strings
+    let nonfinite: Option<str> = loop (i: u64 = 0, in_str: bool = false) {
+        if i >= n { break .None }
+        let b = content.byte(i)
+        if in_str {
+            if b == '\\' {
+                let next_i = if i + 1 < n { i + 2 } else { n }
+                continue(next_i, true)
+            }
+            if b == '"' {
+                continue(i + 1, false)
+            }
+            continue(i + 1, true)
+        }
+        if b == '"' {
+            continue(i + 1, true)
+        }
+        if b == 'N' || b == 'I' || b == '-' {
+            let hit = match_bare_nonfinite(content, i)
+            if hit is .Some(tok) {
+                break .Some(tok)
+            }
+        }
+        continue(i + 1, false)
+    }
+    if nonfinite is .Some(tok) {
+        findings.push(mk_finding(.Error, .JsonNonfinite, rel_path, "bare non-finite JSON token: $tok"))
+        return findings
+    }
+    // Pass 2: strict RFC 8259 validation via std.json.Cursor
+    let cur = std.json.Cursor.new(content)
+    let parse_err: Option<str> = try {
+        cur.skip_value()?
+        let off = cur.offset()
+        let trailing = loop (k: u64 = off) {
+            if k >= n { break false }
+            if !is_ascii_ws(content.byte(k)) { break true }
+            continue(k + 1)
+        }
+        if trailing {
+            .Some("trailing characters after root JSON value")
+        } else {
+            .None
+        }
+    } catch {
+        e => .Some(e.format_in(content))
+    }
+    if parse_err is .Some(msg) {
+        findings.push(mk_finding(.Error, .JsonInvalid, rel_path, msg))
+    }
+    findings
+}
+
+priv fn skip_xml_ws_and_comments(content: str, from: u64) -> u64 {
+    let n = content.len()
+    loop (i: u64 = from) {
+        if i >= n { break n }
+        if is_ascii_ws(content.byte(i)) {
+            continue(i + 1)
+        }
+        if starts_with_icase(content, i, n, "<!--") {
+            let end_pos = find_bytes_from(content, i + 4, "-->")
+            if end_pos is .Some(ep) {
+                continue(ep + 3)
+            }
+            break n
+        }
+        break i
+    }
+}
+
+priv fn loc_is_404(loc: str) -> bool {
+    let trimmed = loc.trim()
+    let split = split_fragment(trimmed)
+    let p = split.path
+    p == "404.html" || p.ends_with("/404.html")
+}
+
+/// Validate XML (`sitemap.xml`, `feed.xml`, or general XML):
+/// checks control characters, prolog/root tag matching, and sitemap `<loc>` invariants (`sitemap_404`).
+pub fn audit_xml(rel_path: str, content: str) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let n = content.len()
+    // Check unescaped ASCII control characters (< 0x20 except \t, \n, \r)
+    for i in 0..n {
+        let b = content.byte(i)
+        if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+            findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "unescaped control character at byte $i"))
+            return findings
+        }
+    }
+    // Skip optional UTF-8 BOM
+    let start0: u64 = if n >= 3 && content.byte(0) == 0xEF && content.byte(1) == 0xBB && content.byte(2) == 0xBF {
+        3
+    } else {
+        0
+    }
+    let start = skip_xml_ws_and_comments(content, start0)
+    if start >= n {
+        findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "empty XML document"))
+        return findings
+    }
+    let starts_decl = starts_with_icase(content, start, n, "<?xml")
+    let starts_urlset = starts_with_icase(content, start, n, "<urlset")
+    let starts_feed = starts_with_icase(content, start, n, "<feed")
+    if !starts_decl && !starts_urlset && !starts_feed {
+        findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "XML must start with <?xml, <urlset, or <feed"))
+        return findings
+    }
+
+    let root_start = if starts_decl {
+        let pi_end = find_bytes_from(content, start + 5, "?>")
+        if pi_end is .Some(pe) {
+            skip_xml_ws_and_comments(content, pe + 2)
+        } else {
+            findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "unterminated <?xml declaration"))
+            return findings
+        }
+    } else {
+        start
+    }
+
+    let is_urlset = starts_with_icase(content, root_start, n, "<urlset")
+    let is_feed = starts_with_icase(content, root_start, n, "<feed")
+    if !is_urlset && !is_feed {
+        findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "expected root <urlset> or <feed> element"))
+        return findings
+    }
+    let close_tag = if is_urlset { "</urlset>" } else { "</feed>" }
+    let root_name = if is_urlset { "urlset" } else { "feed" }
+
+    // Ensure closing root tag appears at the end (ignoring trailing whitespace/comments)
+    let tail_end = trim_range_end(content, root_start, n)
+    let close_len = close_tag.len()
+    let has_close = tail_end >= root_start + close_len
+        && eq_icase_range(content, tail_end - close_len, tail_end, close_tag)
+    if !has_close {
+        findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "missing closing </$root_name> tag"))
+        return findings
+    }
+
+    let is_sitemap = is_urlset || rel_path.ends_with("sitemap.xml")
+    if is_sitemap {
+        let loc_count: u64 = 0
+        loop (i: u64 = root_start, count: u64 = loc_count) {
+            let open_pos = find_bytes_from(content, i, "<loc>")
+            if open_pos is .Some(op) {
+                let body_start = op + 5
+                let close_pos = find_bytes_from(content, body_start, "</loc>")
+                if close_pos is .Some(cp) {
+                    let ls = trim_range_start(content, body_start, cp)
+                    let le = trim_range_end(content, ls, cp)
+                    if le <= ls {
+                        findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "empty <loc> element in sitemap"))
+                    } else {
+                        let loc_v: view str = content[ls..le]
+                        if loc_is_404(loc_v.to_owned()) {
+                            findings.push(mk_finding(.Error, .Sitemap404, rel_path, "sitemap lists 404.html: $loc_v"))
+                        }
+                    }
+                    continue(cp + 6, count + 1)
+                } else {
+                    findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "unterminated <loc> element in sitemap"))
+                    break count
+                }
+            }
+            if count == 0 {
+                findings.push(mk_finding(.Error, .XmlInvalid, rel_path, "sitemap has no <loc> URLs"))
+            }
+            break count
+        }
+    }
+
+    findings
+}
+
+/// Validate RFC 5545 iCalendar:
+/// checks CRLF line endings (`ics_crlf`), `BEGIN:VCALENDAR`/`END:VCALENDAR` (`ics_structure`),
+/// and physical line length `<= 75` UTF-8 bytes (`ics_line_len`).
+pub fn audit_ics(rel_path: str, content: str) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let n = content.len()
+
+    let bad_crlf_count: u64 = 0
+    let first_bad_crlf_line: u64 = 0
+    let line_no: u64 = 1
+    let line_start: u64 = 0
+    let saw_begin = false
+    let saw_end = false
+    let begin_before_end = false
+    let len_errors: u64 = 0
+
+    loop (i: u64 = 0, ls: u64 = line_start, ln: u64 = line_no, bad_crlf: u64 = bad_crlf_count, first_bad: u64 = first_bad_crlf_line, sb: bool = saw_begin, se: bool = saw_end, bbe: bool = begin_before_end, le_cnt: u64 = len_errors) {
+        if i >= n {
+            // Handle final line if content does not end with newline
+            let final_len = n - ls
+            let n_le = if final_len > 75 && le_cnt < 20 {
+                findings.push(mk_finding(.Error, .IcsLineLen, rel_path, "line $ln is $final_len bytes (max 75)"))
+                le_cnt + 1
+            } else {
+                le_cnt
+            }
+            let n_sb = if final_len > 0 {
+                let lv: view str = content[ls..n]
+                if lv == "BEGIN:VCALENDAR" { true } else { sb }
+            } else { sb }
+            let is_end_final = if final_len > 0 {
+                let lv: view str = content[ls..n]
+                lv == "END:VCALENDAR"
+            } else { false }
+            let n_se = se || is_end_final
+            let n_bbe = if !bbe && sb && !se && is_end_final { true } else { bbe }
+            if bad_crlf > 0 {
+                findings.push(mk_finding(.Error, .IcsCrlf, rel_path, "non-CRLF line ending at line $first_bad ($bad_crlf total)"))
+            }
+            if !n_sb || !n_se || !n_bbe {
+                findings.push(mk_finding(.Error, .IcsStructure, rel_path, "missing or misordered BEGIN:VCALENDAR / END:VCALENDAR"))
+            }
+            let _ = n_le
+            break
+        }
+        let b = content.byte(i)
+        if b == '\r' || b == '\n' {
+            let is_crlf = b == '\r' && i + 1 < n && content.byte(i + 1) == '\n'
+            let n_bad = if is_crlf { bad_crlf } else { bad_crlf + 1 }
+            let n_first = if !is_crlf && first_bad == 0 { ln } else { first_bad }
+            let line_len = i - ls
+            let n_le = if line_len > 75 && le_cnt < 20 {
+                findings.push(mk_finding(.Error, .IcsLineLen, rel_path, "line $ln is $line_len bytes (max 75)"))
+                le_cnt + 1
+            } else {
+                le_cnt
+            }
+            let lv: view str = content[ls..i]
+            let is_end = lv == "END:VCALENDAR"
+            let n_sb = if lv == "BEGIN:VCALENDAR" { true } else { sb }
+            let n_se = se || is_end
+            let n_bbe = if !bbe && sb && !se && is_end { true } else { bbe }
+            let next_i = if is_crlf { i + 2 } else { i + 1 }
+            continue(next_i, next_i, ln + 1, n_bad, n_first, n_sb, n_se, n_bbe, n_le)
+        }
+        continue(i + 1, ls, ln, bad_crlf, first_bad, sb, se, bbe, le_cnt)
+    }
+
+    findings
+}

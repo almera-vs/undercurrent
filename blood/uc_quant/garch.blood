@@ -1,0 +1,280 @@
+namespace uc_quant
+
+/// Minimum finite return count in a training window required for a GARCH(1,1) fit.
+pub const MIN_FIT: u64 = 250
+
+/// RiskMetrics EWMA decay factor.
+pub const EWMA_LAMBDA: f64 = 0.94
+
+/// Warm-up return count for EWMA initialization and range-variance scaling.
+pub const EWMA_WARMUP: u64 = 20
+
+/// Minimum daily variance floor for stocks: (0.005)^2.
+pub const VAR_FLOOR: f64 = 0.000025
+
+priv const ALPHAS: [f64; 15] = [
+    0.02, 0.04, 0.06, 0.08, 0.10,
+    0.12, 0.14, 0.16, 0.18, 0.20,
+    0.22, 0.24, 0.26, 0.28, 0.30
+]
+
+priv const PERSISTENCE: [f64; 8] = [
+    0.80, 0.85, 0.90, 0.93, 0.95, 0.97, 0.98, 0.99
+]
+
+priv const WEIGHTS: [f64; 3] = [0.0, 0.5, 1.0]
+
+/// Per-stock GARCH(1,1) / GARCH-X fit parameters matching `undercurrent.vol.GarchParams`.
+@derive(Copy)
+pub struct GarchFit {
+    pub fitted: bool
+    pub alpha: f64
+    pub beta: f64
+    pub target: f64
+    pub weight: f64
+    pub rv_scale: f64
+}
+
+priv fn unfitted() -> GarchFit {
+    GarchFit {
+        fitted: false,
+        alpha: std.f64.NAN,
+        beta: std.f64.NAN,
+        target: std.f64.NAN,
+        weight: std.f64.NAN,
+        rv_scale: std.f64.NAN
+    }
+}
+
+priv fn innovation(r2: f64, rv_t: f64, rv_sc: f64, has_rv: bool, w: f64) -> f64 {
+    if !has_rv {
+        return r2
+    }
+    let x = rv_t * rv_sc
+    if std.f64.is_finite(x) {
+        (1.0 - w) * r2 + w * x
+    } else {
+        r2
+    }
+}
+
+/// Fit one stock on sessions `lo..hi` by exact Gaussian quasi-likelihood grid search.
+///
+/// Mirrors `undercurrent.vol.fit_garch` including variance targeting (`omega = target * (1 - p)`),
+/// segment resets (`h = target`), missing-return expectation updates, optional range-variance
+/// scaling (`rv_scale = sum(r^2) / sum(rv)` when at least `EWMA_WARMUP` pairs are finite and
+/// `rv > 0`), and `np.argmax` tie-breaking in `(weight, alpha, persistence)` order.
+pub fn fit_garch_stock(
+    ret: [f64],
+    seg: [i64],
+    rv: [f64],
+    has_rv: bool,
+    lo: u64,
+    hi: u64,
+    floor: f64
+) -> GarchFit {
+    if hi <= lo || hi > ret.len() || hi > seg.len() {
+        return unfitted()
+    }
+    if has_rv && hi > rv.len() {
+        return unfitted()
+    }
+
+    let cnt: u64 = 0
+    let r2_total: f64 = 0.0
+    for t in lo..hi {
+        let r = ret[t]
+        if std.f64.is_finite(r) {
+            cnt += 1
+            r2_total += r * r
+        }
+    }
+    if cnt < MIN_FIT {
+        return unfitted()
+    }
+    let target = r2_total / cnt.to_f64()
+    if !(std.f64.is_finite(target) && target > floor) {
+        return unfitted()
+    }
+
+    let rv_scale: f64 = 1.0
+    if has_rv {
+        let both_cnt: u64 = 0
+        let r2_both: f64 = 0.0
+        let rv_both: f64 = 0.0
+        for t in lo..hi {
+            let r = ret[t]
+            let rx = rv[t]
+            if std.f64.is_finite(r) && std.f64.is_finite(rx) && rx > 0.0 {
+                both_cnt += 1
+                r2_both += r * r
+                rv_both += rx
+            }
+        }
+        if both_cnt >= EWMA_WARMUP && rv_both > 0.0 {
+            let sc = r2_both / rv_both
+            if std.f64.is_finite(sc) && sc > 0.0 {
+                rv_scale = sc
+            }
+        }
+    }
+
+    let w_count: u64 = if has_rv { 3 } else { 1 }
+    let has_best: bool = false
+    let best_ll: f64 = std.f64.NEG_INFINITY
+    let best_a: f64 = std.f64.NAN
+    let best_b: f64 = std.f64.NAN
+    let best_w: f64 = std.f64.NAN
+
+    for wi in 0..w_count {
+        let w = WEIGHTS[wi]
+        for ai in 0..ALPHAS.len() {
+            let a = ALPHAS[ai]
+            for pi in 0..PERSISTENCE.len() {
+                let p = PERSISTENCE[pi]
+                let b = p - a
+                if b <= 0.0 {
+                    continue
+                }
+                let omega = target * (1.0 - p)
+                let h = target
+                let ll: f64 = 0.0
+                for t in lo..hi {
+                    if t > lo && seg[t] != seg[t - 1] {
+                        h = target
+                    }
+                    let r = ret[t]
+                    if std.f64.is_finite(r) {
+                        let r2 = r * r
+                        ll -= 0.5 * (std.f64.ln(h) + r2 / h)
+                        let rv_t = if has_rv { rv[t] } else { 0.0 }
+                        let e2 = innovation(r2, rv_t, rv_scale, has_rv, w)
+                        h = std.f64.max(omega + a * e2 + b * h, floor)
+                    } else {
+                        h = std.f64.max(omega + p * h, floor)
+                    }
+                }
+                if !has_best || ll > best_ll {
+                    has_best = true
+                    best_ll = ll
+                    best_a = a
+                    best_b = b
+                    best_w = w
+                }
+            }
+        }
+    }
+
+    if !has_best {
+        return unfitted()
+    }
+    GarchFit {
+        fitted: true,
+        alpha: best_a,
+        beta: best_b,
+        target: target,
+        weight: best_w,
+        rv_scale: rv_scale
+    }
+}
+
+/// Run the GARCH(1,1) / GARCH-X variance filter for one stock on sessions `lo..hi`.
+///
+/// Writes `hi - lo` next-session variance forecasts into `out[0..(hi - lo)]`,
+/// filling NaN when `!fit.fitted`. Mirrors `undercurrent.vol._garch_path`.
+pub fn garch_filter_stock(
+    ret: [f64],
+    seg: [i64],
+    rv: [f64],
+    has_rv: bool,
+    fit: GarchFit,
+    lo: u64,
+    hi: u64,
+    floor: f64,
+    mut out: [f64]
+) {
+    if hi <= lo {
+        return
+    }
+    let span = hi - lo
+    if out.len() < span || hi > ret.len() || hi > seg.len() {
+        return
+    }
+    if has_rv && hi > rv.len() {
+        return
+    }
+    let valid_fit = fit.fitted
+        && std.f64.is_finite(fit.alpha)
+        && std.f64.is_finite(fit.beta)
+        && std.f64.is_finite(fit.target)
+    if !valid_fit {
+        for j in 0..span {
+            out[j] = std.f64.NAN
+        }
+        return
+    }
+
+    let a = fit.alpha
+    let b = fit.beta
+    let v = fit.target
+    let wt = if std.f64.is_finite(fit.weight) { fit.weight } else { 0.0 }
+    let rv_sc = if std.f64.is_finite(fit.rv_scale) { fit.rv_scale } else { 1.0 }
+    let p = a + b
+    let omega = v * (1.0 - p)
+    let h = v
+
+    for j in 0..span {
+        let t = lo + j
+        if t > lo && seg[t] != seg[t - 1] {
+            h = v
+        }
+        let r = ret[t]
+        if std.f64.is_finite(r) {
+            let r2 = r * r
+            let rv_t = if has_rv { rv[t] } else { 0.0 }
+            let e2 = innovation(r2, rv_t, rv_sc, has_rv, wt)
+            h = std.f64.max(omega + a * e2 + b * h, floor)
+        } else {
+            h = std.f64.max(omega + p * h, floor)
+        }
+        out[j] = h
+    }
+}
+
+/// RiskMetrics EWMA variance filter for one stock across the entire return series.
+///
+/// Mirrors `undercurrent.vol.ewma_path`: resets warm-up on segment breaks, emits NaN
+/// until `EWMA_WARMUP` finite returns are seen, starts at `max(mean(r^2), floor)`, and
+/// updates on finite returns via `max(EWMA_LAMBDA * h + (1 - EWMA_LAMBDA) * r^2, floor)`.
+pub fn ewma_filter_stock(ret: [f64], seg: [i64], floor: f64, mut out: [f64]) {
+    let n = ret.len()
+    if seg.len() < n || out.len() < n {
+        return
+    }
+    let h: f64 = std.f64.NAN
+    let acc: f64 = 0.0
+    let cnt: u64 = 0
+    let one_minus_lam: f64 = 1.0 - EWMA_LAMBDA
+
+    for t in 0..n {
+        if t > 0 && seg[t] != seg[t - 1] {
+            h = std.f64.NAN
+            acc = 0.0
+            cnt = 0
+        }
+        let r = ret[t]
+        if std.f64.is_finite(r) {
+            let e2 = r * r
+            if std.f64.is_finite(h) {
+                h = std.f64.max(EWMA_LAMBDA * h + one_minus_lam * e2, floor)
+            } else {
+                acc += e2
+                cnt += 1
+                if cnt >= EWMA_WARMUP {
+                    h = std.f64.max(acc / cnt.to_f64(), floor)
+                }
+            }
+        }
+        out[t] = h
+    }
+}

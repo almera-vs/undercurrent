@@ -1,0 +1,4 @@
+Workspace {
+    members: ["uc_audit", "uc_quant", "uc_verify"]
+    toolchain: "0.0.28"
+}

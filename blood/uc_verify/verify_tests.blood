@@ -1,0 +1,287 @@
+namespace uc_verify
+
+// Exhaustive model-checking, non-vacuous reachability, and mutation-gate tests for:
+// 1. `BasketModel` (`src/undercurrent/basket.py`)
+// 2. `StudyModel` (`src/undercurrent/study.py`)
+
+priv fn push_basket_faults(mask: u8, mut broken: Vec<verify.FailureId>) {
+    if (mask & FAULT_SIZE_EXACT) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("size-exact")))
+    }
+    if (mask & FAULT_INELIGIBLE_HELD) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("ineligible-held")))
+    }
+    if (mask & FAULT_SECTOR_CAP) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("sector-cap")))
+    }
+    if (mask & FAULT_WEIGHTS) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("weights-sum")))
+    }
+    if (mask & FAULT_TURNOVER) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("turnover-bound")))
+    }
+    if (mask & FAULT_COST) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("negative-cost")))
+    }
+    if (mask & FAULT_HYSTERESIS) != 0u8 {
+        broken.push(verify.FailureId.invariant("basket", verify.FailureKind.Custom("hysteresis-broken")))
+    }
+}
+
+priv fn push_study_faults(mask: u8, mut broken: Vec<verify.FailureId>) {
+    if (mask & SFAULT_SAME_DAY_AFTER_CLOSE) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("same-day-after-close")))
+    }
+    if (mask & SFAULT_ENTRY_ON_DIGEST) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("entry-on-digest")))
+    }
+    if (mask & SFAULT_PUB_AFTER_AS_OF) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("pub-after-as-of")))
+    }
+    if (mask & SFAULT_ENTRY_AFTER_AS_OF) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("entry-after-as-of")))
+    }
+    if (mask & SFAULT_HORIZON_AFTER_AS_OF) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("horizon-after-as-of")))
+    }
+    if (mask & SFAULT_HOLE_CROSSING) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("hole-crossing")))
+    }
+    if (mask & SFAULT_ENTRY_LAG) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("entry-lag")))
+    }
+    if (mask & SFAULT_ENTRY_UNTRADABLE) != 0u8 {
+        broken.push(verify.FailureId.invariant("study", verify.FailureKind.Custom("entry-untradable")))
+    }
+}
+
+impl verify.Named<BasketAct> for BasketModel {
+    fn action_name(_m: Self, a: BasketAct) -> str { basket_act_name(a) }
+}
+
+impl verify.Model<BasketState, BasketAct> for BasketModel {
+    fn init(_m: Self, mut out: Vec<BasketState>) { basket_init(mut out) }
+    fn actions(_m: Self, s: BasketState, mut out: Vec<BasketAct>) { basket_choices(s, mut out) }
+    fn step(_m: Self, s: BasketState, a: BasketAct) -> Option<BasketState> {
+        basket_step_with(s, a, .None)
+    }
+    fn check(_m: Self, s: BasketState, mut broken: Vec<verify.FailureId>) {
+        push_basket_faults(basket_check_faults(s), mut broken)
+    }
+}
+
+impl verify.Named<BasketAct> for BuggyBasketModel {
+    fn action_name(_m: Self, a: BasketAct) -> str { basket_act_name(a) }
+}
+
+impl verify.Model<BasketState, BasketAct> for BuggyBasketModel {
+    fn init(_m: Self, mut out: Vec<BasketState>) { basket_init(mut out) }
+    fn actions(_m: Self, s: BasketState, mut out: Vec<BasketAct>) { basket_choices(s, mut out) }
+    fn step(m: Self, s: BasketState, a: BasketAct) -> Option<BasketState> {
+        basket_step_with(s, a, .Some(m.bug))
+    }
+    fn check(_m: Self, s: BasketState, mut broken: Vec<verify.FailureId>) {
+        push_basket_faults(basket_check_faults(s), mut broken)
+    }
+}
+
+impl verify.Named<StudyAct> for StudyModel {
+    fn action_name(_m: Self, a: StudyAct) -> str { study_act_name(a) }
+}
+
+impl verify.Model<StudyState, StudyAct> for StudyModel {
+    fn init(_m: Self, mut out: Vec<StudyState>) { study_init(mut out) }
+    fn actions(_m: Self, s: StudyState, mut out: Vec<StudyAct>) { study_choices(s, mut out) }
+    fn step(_m: Self, s: StudyState, a: StudyAct) -> Option<StudyState> {
+        study_step_with(s, a, .None)
+    }
+    fn check(_m: Self, s: StudyState, mut broken: Vec<verify.FailureId>) {
+        push_study_faults(study_check_faults(s), mut broken)
+    }
+}
+
+impl verify.Named<StudyAct> for BuggyStudyModel {
+    fn action_name(_m: Self, a: StudyAct) -> str { study_act_name(a) }
+}
+
+impl verify.Model<StudyState, StudyAct> for BuggyStudyModel {
+    fn init(_m: Self, mut out: Vec<StudyState>) { study_init(mut out) }
+    fn actions(_m: Self, s: StudyState, mut out: Vec<StudyAct>) { study_choices(s, mut out) }
+    fn step(m: Self, s: StudyState, a: StudyAct) -> Option<StudyState> {
+        study_step_with(s, a, .Some(m.bug))
+    }
+    fn check(_m: Self, s: StudyState, mut broken: Vec<verify.FailureId>) {
+        push_study_faults(study_check_faults(s), mut broken)
+    }
+}
+
+test "BasketModel exhaustively proves all 6 safety invariants with zero deadlocks" {
+    let sp = verify.spec<BasketModel, BasketState, BasketAct>(BasketModel {})
+    let explored = sp.try_explore(.{ name: "uc_basket", deadlock: true })
+    verify.Proof.assert_proved(explored.verdict)
+    let assert .Proved { stats: .Graph { states, edges, depth, folded, .. } } = explored.verdict
+    assert states > 100u64
+    assert edges > states
+    assert depth >= 3u32
+    assert folded == 0u64
+    let _ = dbg("uc_basket proved: states=${states} edges=${edges} depth=${depth}")
+}
+
+test "BasketModel reaches hysteresis keep, sector cap, fallback pass, and under-N regimes" {
+    let sp = verify.spec<BasketModel, BasketState, BasketAct>(BasketModel {})
+    let explored = sp.try_explore(.{ name: "uc_basket_reach", deadlock: true })
+    verify.Proof.assert_proved(explored.verdict)
+
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "sector_cap_active")
+    rt.expect(.Reachable, "fallback_pass_active")
+    rt.expect(.Reachable, "under_n_universe")
+    rt.expect(.Reachable, "empty_universe")
+    rt.expect(.Reachable, "hysteresis_keep_outside_top_n")
+
+    let n_states: u64 = explored.space.states_len()
+    for i: u64 in 0u64..n_states {
+        if explored.space.get_cloned(i) is .Some(s) {
+            if s.settled {
+                let held_n: u8 = basket_popcount(s.held)
+                let elig_n: u8 = basket_popcount(s.elig)
+                let sec0_held: u8 = basket_sector_count(s.held, 0u8)
+                let sec0_elig: u8 = basket_sector_count(s.elig, 0u8)
+                if sec0_elig == 3u8 && basket_cap_feasible(s.elig) && sec0_held == 2u8 {
+                    rt.reachable("sector_cap_active")
+                }
+                if !basket_cap_feasible(s.elig) && sec0_held > BASKET_MAX_PER_SECTOR {
+                    rt.reachable("fallback_pass_active")
+                }
+                if elig_n > 0u8 && elig_n < BASKET_N && held_n == elig_n {
+                    rt.reachable("under_n_universe")
+                }
+                if elig_n == 0u8 && held_n == 0u8 {
+                    rt.reachable("empty_universe")
+                }
+                for st: u8 in 0u8..BASKET_UNIVERSE {
+                    if basket_has(s.held, st) && basket_eligible_rank(s.elig, s.rank_id, st) == BASKET_N {
+                        rt.reachable("hysteresis_keep_outside_top_n")
+                    }
+                }
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+test "BuggyBasketModel mutants are caught by verify.breaks mutation gate" {
+    let p_delisted = verify.spec<BuggyBasketModel, BasketState, BasketAct>(
+        BuggyBasketModel { bug: BasketBug.KeepDelisted },
+    ).try_explore(.{ name: "uc_basket_bug_delisted", deadlock: false }).verdict
+
+    let p_cap = verify.spec<BuggyBasketModel, BasketState, BasketAct>(
+        BuggyBasketModel { bug: BasketBug.IgnoreSectorCap },
+    ).try_explore(.{ name: "uc_basket_bug_cap", deadlock: false }).verdict
+
+    let p_hyst = verify.spec<BuggyBasketModel, BasketState, BasketAct>(
+        BuggyBasketModel { bug: BasketBug.DropHysteresis },
+    ).try_explore(.{ name: "uc_basket_bug_hyst", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("keep_delisted", p_delisted, .{ op: .Some("basket"), kind: .Some(.Custom("ineligible-held")) }),
+        verify.breaks("ignore_sector_cap", p_cap, .{ op: .Some("basket"), kind: .Some(.Custom("sector-cap")) }),
+        verify.breaks("drop_hysteresis", p_hyst, .{ op: .Some("basket"), kind: .Some(.Custom("hysteresis-broken")) }),
+    ])
+}
+
+test "StudyModel exhaustively proves all 5 safety invariants with zero deadlocks" {
+    let sp = verify.spec<StudyModel, StudyState, StudyAct>(StudyModel {})
+    let explored = sp.try_explore(.{ name: "uc_study", deadlock: true })
+    verify.Proof.assert_proved(explored.verdict)
+    let assert .Proved { stats: .Graph { states, edges, depth, folded, .. } } = explored.verdict
+    assert states > 100u64
+    assert edges > states
+    assert depth >= 4u32
+    assert folded == 0u64
+    let _ = dbg("uc_study proved: states=${states} edges=${edges} depth=${depth}")
+}
+
+test "StudyModel reaches every publication bucket, after-cutoff roll, hole rejection, and untradable block" {
+    let sp = verify.spec<StudyModel, StudyState, StudyAct>(StudyModel {})
+    let explored = sp.try_explore(.{ name: "uc_study_reach", deadlock: true })
+    verify.Proof.assert_proved(explored.verdict)
+
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "before_close_car")
+    rt.expect(.Reachable, "between_close_and_cutoff_car")
+    rt.expect(.Reachable, "after_cutoff_roll")
+    rt.expect(.Reachable, "holiday_roll")
+    rt.expect(.Reachable, "hole_rejected_horizon")
+    rt.expect(.Reachable, "untradable_blocked")
+    rt.expect(.Reachable, "max_lag_blocked")
+    rt.expect(.Reachable, "pit_horizon_blocked")
+
+    let n_states: u64 = explored.space.states_len()
+    for i: u64 in 0u64..n_states {
+        if explored.space.get_cloned(i) is .Some(s) {
+            if s.phase is StudyPhase.Evaluated {
+                if s.car_active && s.bucket is PubBucket.BeforeClose {
+                    rt.reachable("before_close_car")
+                }
+                if s.car_active && s.bucket is PubBucket.BetweenCloseAndCutoff {
+                    rt.reachable("between_close_and_cutoff_car")
+                }
+                if s.car_active && s.bucket is PubBucket.AfterCutoff && s.digest_session == s.pub_day + 1u8 {
+                    rt.reachable("after_cutoff_roll")
+                }
+                if s.car_active && s.bucket is PubBucket.OnHoliday {
+                    rt.reachable("holiday_roll")
+                }
+                let exit_s: u8 = s.entry_session + STUDY_HORIZON
+                if s.entry_ok && !s.car_active && exit_s <= s.as_of && exit_s < STUDY_SESSIONS {
+                    if study_segment(s.entry_session, s.hole_after) != study_segment(exit_s, s.hole_after) {
+                        rt.reachable("hole_rejected_horizon")
+                    }
+                }
+                if s.entry_ok && !s.car_active && exit_s > s.as_of && exit_s < STUDY_SESSIONS {
+                    rt.reachable("pit_horizon_blocked")
+                }
+            }
+            if s.phase is StudyPhase.Entered {
+                if !s.entry_ok && !s.entry_tradable {
+                    rt.reachable("untradable_blocked")
+                }
+                if !s.entry_ok && s.extra_lag > STUDY_MAX_ENTRY_LAG {
+                    rt.reachable("max_lag_blocked")
+                }
+            }
+        }
+    }
+    rt.assert_all()
+}
+
+test "BuggyStudyModel mutants are caught by verify.breaks mutation gate" {
+    let p_digest = verify.spec<BuggyStudyModel, StudyState, StudyAct>(
+        BuggyStudyModel { bug: StudyBug.EnterOnDigest },
+    ).try_explore(.{ name: "uc_study_bug_digest", deadlock: false }).verdict
+
+    let p_after_close = verify.spec<BuggyStudyModel, StudyState, StudyAct>(
+        BuggyStudyModel { bug: StudyBug.SameDayAfterClose },
+    ).try_explore(.{ name: "uc_study_bug_after_close", deadlock: false }).verdict
+
+    let p_hole = verify.spec<BuggyStudyModel, StudyState, StudyAct>(
+        BuggyStudyModel { bug: StudyBug.CrossHole },
+    ).try_explore(.{ name: "uc_study_bug_hole", deadlock: false }).verdict
+
+    let p_untrad = verify.spec<BuggyStudyModel, StudyState, StudyAct>(
+        BuggyStudyModel { bug: StudyBug.EnterUntradable },
+    ).try_explore(.{ name: "uc_study_bug_untradable", deadlock: false }).verdict
+
+    let p_pit = verify.spec<BuggyStudyModel, StudyState, StudyAct>(
+        BuggyStudyModel { bug: StudyBug.FutureHorizonLeak },
+    ).try_explore(.{ name: "uc_study_bug_pit", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("enter_on_digest", p_digest, .{ op: .Some("study"), kind: .Some(.Custom("entry-on-digest")) }),
+        verify.breaks("same_day_after_close", p_after_close, .{ op: .Some("study"), kind: .Some(.Custom("same-day-after-close")) }),
+        verify.breaks("cross_hole", p_hole, .{ op: .Some("study"), kind: .Some(.Custom("hole-crossing")) }),
+        verify.breaks("enter_untradable", p_untrad, .{ op: .Some("study"), kind: .Some(.Custom("entry-untradable")) }),
+        verify.breaks("future_horizon_leak", p_pit, .{ op: .Some("study"), kind: .Some(.Custom("horizon-after-as-of")) }),
+    ])
+}

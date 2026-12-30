@@ -1,0 +1,6 @@
+Package {
+    name: "uc_audit"
+    entry: "uc_audit.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Scheduler]
+}

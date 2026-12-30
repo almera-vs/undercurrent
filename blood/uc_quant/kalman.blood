@@ -1,0 +1,141 @@
+namespace uc_quant
+
+/// Prior beta on factor 0 (WIG).
+pub const PRIOR_0: f64 = 1.0
+
+/// Prior beta on factor 1 (TBSP).
+pub const PRIOR_1: f64 = 0.0
+
+/// Prior standard deviation of the WIG beta.
+pub const PRIOR_SD_WIG: f64 = 1.0
+
+/// Observations required after each (re)start before betas and innovations are reported.
+pub const WARMUP: u64 = 60
+
+/// Floor on idiosyncratic residual variance as a fraction of predicted stock variance.
+pub const R_FLOOR: f64 = 0.1
+
+/// Run the 2-factor Kalman filter (WIG + TBSP) for one stock on sessions `lo..hi`.
+///
+/// Mirrors `undercurrent.beta._run` starting from the prior state with symmetric 2x2
+/// covariance `P`, diagonal process noise `Q = diag(q^2, (q * ratio)^2)`, factor covariance
+/// `cov_f = [[hf0, corr01 * sqrt(hf0 * hf1)], [..., hf1]]`, and residual variance floor
+/// `max(h_i - b^T cov_f b, R_FLOOR * h_i)`. Writes NaN unless `known && nobs > WARMUP`.
+/// Returns the pooled predictive log-likelihood contribution `-0.5 * sum(ln(S) + v^2 / S)`.
+pub fn kalman_filter_stock(
+    ret: [f64],
+    h_pred: [f64],
+    f0: [f64],
+    f1: [f64],
+    hf0: [f64],
+    hf1: [f64],
+    seg: [i64],
+    q: f64,
+    ratio: f64,
+    corr01: f64,
+    lo: u64,
+    hi: u64,
+    mut beta0_out: [f64],
+    mut beta1_out: [f64],
+    mut v_out: [f64],
+    mut s_out: [f64]
+) -> f64 {
+    if hi <= lo {
+        return 0.0
+    }
+    let span = hi - lo
+    if hi > ret.len() || hi > h_pred.len() || hi > f0.len() || hi > f1.len() {
+        return 0.0
+    }
+    if hi > hf0.len() || hi > hf1.len() || hi > seg.len() {
+        return 0.0
+    }
+    if beta0_out.len() < span || beta1_out.len() < span || v_out.len() < span || s_out.len() < span {
+        return 0.0
+    }
+
+    let prior_sd1 = PRIOR_SD_WIG * ratio
+    let p0_00 = PRIOR_SD_WIG * PRIOR_SD_WIG
+    let p0_11 = prior_sd1 * prior_sd1
+    let q_sd1 = q * ratio
+    let q00 = q * q
+    let q11 = q_sd1 * q_sd1
+
+    let b0: f64 = PRIOR_0
+    let b1: f64 = PRIOR_1
+    let p00: f64 = p0_00
+    let p01: f64 = 0.0
+    let p11: f64 = p0_11
+    let nobs: u64 = 0
+    let ll: f64 = 0.0
+
+    for j in 0..span {
+        beta0_out[j] = std.f64.NAN
+        beta1_out[j] = std.f64.NAN
+        v_out[j] = std.f64.NAN
+        s_out[j] = std.f64.NAN
+
+        let t = lo + j
+        if t > 0 && seg[t] != seg[t - 1] {
+            b0 = PRIOR_0
+            b1 = PRIOR_1
+            p00 = p0_00
+            p01 = 0.0
+            p11 = p0_11
+            nobs = 0
+        }
+
+        p00 += q00
+        p11 += q11
+
+        let ft0 = f0[t]
+        let ft1 = f1[t]
+        let hft0 = hf0[t]
+        let hft1 = hf1[t]
+        if !(std.f64.is_finite(ft0)
+            && std.f64.is_finite(ft1)
+            && std.f64.is_finite(hft0)
+            && std.f64.is_finite(hft1))
+        {
+            continue
+        }
+
+        let r = ret[t]
+        let hi_ = h_pred[t]
+        if !(std.f64.is_finite(r) && std.f64.is_finite(hi_)) {
+            continue
+        }
+
+        let sd0 = std.f64.sqrt(std.f64.max(hft0, 0.0))
+        let sd1 = std.f64.sqrt(std.f64.max(hft1, 0.0))
+        let c00 = sd0 * sd0
+        let c01 = corr01 * sd0 * sd1
+        let c11 = sd1 * sd1
+        let factor_var = b0 * b0 * c00 + 2.0 * b0 * b1 * c01 + b1 * b1 * c11
+        let resid_var = std.f64.max(hi_ - factor_var, R_FLOOR * hi_)
+
+        let fp0 = p00 * ft0 + p01 * ft1
+        let fp1 = p01 * ft0 + p11 * ft1
+        let s = fp0 * ft0 + fp1 * ft1 + resid_var
+        let v = r - (b0 * ft0 + b1 * ft1)
+        let k0 = fp0 / s
+        let k1 = fp1 / s
+
+        b0 += k0 * v
+        b1 += k1 * v
+        p00 -= k0 * fp0
+        p01 -= k0 * fp1
+        p11 -= k1 * fp1
+
+        nobs += 1
+        if nobs > WARMUP {
+            ll -= 0.5 * (std.f64.ln(s) + (v * v) / s)
+            beta0_out[j] = b0
+            beta1_out[j] = b1
+            v_out[j] = v
+            s_out[j] = s
+        }
+    }
+
+    ll
+}

@@ -1,0 +1,469 @@
+namespace uc_verify
+
+// Finite-state verification model of `src/undercurrent/study.py` event alignment,
+// digest cut-off, point-in-time `as_of`, entry tradability, and calendar-hole segmentation.
+//
+// Scaled GPW parameters:
+// - `STUDY_SESSIONS = 6` (indices `0..6`)
+// - `STUDY_MAX_ENTRY_LAG = 2` (maximum allowed `entry - day0` sessions)
+// - `STUDY_HORIZON = 2` (post-entry evaluation window `(entry, entry + H]`)
+// - GPW close = `17:05` Warsaw, nightly digest cut-off = `18:30` Warsaw
+// - `hole_after`: `0..5` places a data hole between `hole_after` and `hole_after + 1`,
+//   splitting segment `0` from segment `1`; `STUDY_NO_HOLE = 6` means contiguous calendar.
+//
+// Mirrors `digest_day`, `entry_offset`, `calendar_segments`, and `compute_event_ars`
+// in `src/undercurrent/study.py` faithfully:
+// - `BeforeClose` (`<= 17:05` on session `p`): `day0 = p`, `digest = p`, `entry = p + 1`
+// - `BetweenCloseAndCutoff` (`17:05..18:30` on session `p`): `day0 = p + 1`, `digest = p`, `entry = p + 1`
+// - `AfterCutoff` (`> 18:30` on session `p`): `day0 = p + 1`, `digest = p + 1`, `entry = p + 2`
+// - `OnHoliday` (between `p` and `p + 1`, no session on pub day): `day0 = p + 1`, `digest = p + 1`, `entry = p + 2`
+
+pub const STUDY_SESSIONS: u8 = 6u8
+pub const STUDY_MAX_ENTRY_LAG: u8 = 2u8
+pub const STUDY_HORIZON: u8 = 2u8
+pub const STUDY_NO_HOLE: u8 = 6u8
+
+pub const SFAULT_SAME_DAY_AFTER_CLOSE: u8 = 1u8
+pub const SFAULT_ENTRY_ON_DIGEST: u8 = 2u8
+pub const SFAULT_PUB_AFTER_AS_OF: u8 = 4u8
+pub const SFAULT_ENTRY_AFTER_AS_OF: u8 = 8u8
+pub const SFAULT_HORIZON_AFTER_AS_OF: u8 = 16u8
+pub const SFAULT_HOLE_CROSSING: u8 = 32u8
+pub const SFAULT_ENTRY_LAG: u8 = 64u8
+pub const SFAULT_ENTRY_UNTRADABLE: u8 = 128u8
+
+/// Publication time bucket relative to session `pub_day`.
+@derive(Eq, Ord, Hash, Copy)
+pub enum PubBucket {
+    /// Published on trading day `p` at or before GPW close `17:05` Warsaw.
+    BeforeClose,
+    /// Published on trading day `p` strictly after `17:05` and at or before `18:30` digest cut-off.
+    BetweenCloseAndCutoff,
+    /// Published on trading day `p` strictly after `18:30` digest cut-off.
+    AfterCutoff,
+    /// Published on a holiday/weekend after session `p` and before session `p + 1`.
+    OnHoliday,
+}
+
+/// Lifecycle phase of the event-study state machine.
+@derive(Eq, Ord, Hash, Copy)
+pub enum StudyPhase {
+    /// No active event yet; calendar/hole/`as_of` can be configured and an event published.
+    Idle,
+    /// Event published (`day0`, `digest_session`, `entry_session` computed), ready to attempt entry.
+    Published,
+    /// Entry decision made (`entry_ok` reflects lag, tradability, segment, and `as_of`).
+    Entered,
+    /// Horizon return `(entry, entry + H]` decision made (`car_active`).
+    Evaluated,
+}
+
+/// Calendar segment (`0` before the hole, `1` after the hole).
+pub fn study_segment(session: u8, hole_after: u8) -> u8 {
+    if hole_after < STUDY_SESSIONS && session > hole_after {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Computes `(day0, digest_session)` from `(pub_day, bucket)` matching `study.py`.
+pub fn study_day0(pub_day: u8, bucket: PubBucket) -> u8 {
+    match bucket {
+        PubBucket.BeforeClose => pub_day,
+        PubBucket.BetweenCloseAndCutoff => pub_day + 1u8,
+        PubBucket.AfterCutoff => pub_day + 1u8,
+        PubBucket.OnHoliday => pub_day + 1u8,
+    }
+}
+
+pub fn study_digest_session(pub_day: u8, bucket: PubBucket) -> u8 {
+    match bucket {
+        PubBucket.BeforeClose => pub_day,
+        PubBucket.BetweenCloseAndCutoff => pub_day,
+        PubBucket.AfterCutoff => pub_day + 1u8,
+        PubBucket.OnHoliday => pub_day + 1u8,
+    }
+}
+
+/// First session strictly after `digest_session` (plus optional `extra_lag` simulating missing
+/// / suspended intermediate sessions to stress `MAX_ENTRY_LAG`).
+pub fn study_entry_session(digest_session: u8, extra_lag: u8) -> u8 {
+    digest_session + 1u8 + extra_lag
+}
+
+/// Compact finite state for the event-study alignment & look-ahead machine.
+@derive(Eq, Ord, Hash, Copy)
+pub struct StudyState {
+    pub phase: StudyPhase,
+    pub as_of: u8,
+    pub hole_after: u8,
+    pub pub_day: u8,
+    pub bucket: PubBucket,
+    pub day0: u8,
+    pub digest_session: u8,
+    pub entry_session: u8,
+    pub extra_lag: u8,
+    pub entry_tradable: bool,
+    pub entry_ok: bool,
+    pub car_active: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum StudyAct {
+    /// Advance point-in-time `as_of` clock by one session.
+    AdvanceAsOf,
+    /// Introduce or move a calendar data hole between `after` and `after + 1`.
+    SetHole { after: u8 },
+    /// Publish a report on `pub_day` in time bucket `bucket`.
+    Publish { bucket: PubBucket, pub_day: u8 },
+    /// Mark entry session tradable or untradable (zero volume), optionally with extra lag.
+    ConfigureEntry { tradable: bool, extra_lag: u8 },
+    /// Attempt trade entry at `entry_session`.
+    AttemptEntry,
+    /// Attempt horizon return evaluation over `(entry, entry + H]`.
+    EvaluateHorizon,
+    /// Reset back to `Idle` at current `as_of` / `hole_after`.
+    ResetEvent,
+}
+
+pub fn study_bucket_name(b: PubBucket) -> str {
+    match b {
+        PubBucket.BeforeClose => "before-close",
+        PubBucket.BetweenCloseAndCutoff => "close-to-cutoff",
+        PubBucket.AfterCutoff => "after-cutoff",
+        PubBucket.OnHoliday => "holiday",
+    }
+}
+
+pub fn study_act_name(a: StudyAct) -> str {
+    match a {
+        StudyAct.AdvanceAsOf => "advance-as-of",
+        StudyAct.SetHole { after } => "set-hole-${after}",
+        StudyAct.Publish { bucket, pub_day } => "publish-${study_bucket_name(bucket)}-${pub_day}",
+        StudyAct.ConfigureEntry { tradable, extra_lag } => {
+            let t: str = if tradable { "tradable" } else { "halted" }
+            "config-${t}-lag${extra_lag}"
+        },
+        StudyAct.AttemptEntry => "attempt-entry",
+        StudyAct.EvaluateHorizon => "evaluate-horizon",
+        StudyAct.ResetEvent => "reset-event",
+    }
+}
+
+/// Which deliberate bug a mutant model injects for `verify.breaks` mutation testing.
+@derive(Eq, Ord, Hash, Copy)
+pub enum StudyBug {
+    /// Allows entry on `digest_session` itself (1-session look-ahead bug!).
+    EnterOnDigest,
+    /// Allows `BetweenCloseAndCutoff` event to enter on `pub_day` itself (after-close leak!).
+    SameDayAfterClose,
+    /// Allows CAR evaluation across a calendar data hole.
+    CrossHole,
+    /// Allows entry when `entry_tradable == false` (zero-volume phantom fill!).
+    EnterUntradable,
+    /// Drops `as_of` cut-off on horizon evaluation (future return look-ahead!).
+    FutureHorizonLeak,
+}
+
+@derive(Copy)
+pub struct StudyModel {}
+
+@derive(Copy)
+pub struct BuggyStudyModel { pub bug: StudyBug }
+
+pub fn study_init(mut out: Vec<StudyState>) {
+    out.push(StudyState {
+        phase: StudyPhase.Idle,
+        as_of: 0u8,
+        hole_after: STUDY_NO_HOLE,
+        pub_day: 0u8,
+        bucket: PubBucket.BeforeClose,
+        day0: 0u8,
+        digest_session: 0u8,
+        entry_session: 0u8,
+        extra_lag: 0u8,
+        entry_tradable: true,
+        entry_ok: false,
+        car_active: false,
+    })
+}
+
+pub fn study_choices(s: StudyState, mut out: Vec<StudyAct>) {
+    match s.phase {
+        StudyPhase.Idle => {
+            if s.as_of + 1u8 < STUDY_SESSIONS {
+                out.push(StudyAct.AdvanceAsOf)
+            }
+            // Place a hole at key positions (0..4) or clear it (STUDY_NO_HOLE).
+            for h: u8 in 1u8..5u8 {
+                if h != s.hole_after {
+                    out.push(StudyAct.SetHole { after: h })
+                }
+            }
+            if s.hole_after != STUDY_NO_HOLE {
+                out.push(StudyAct.SetHole { after: STUDY_NO_HOLE })
+            }
+            // Publish on ANY session `0..=s.as_of` (point-in-time cut) in any of the 4 buckets.
+            for pd: u8 in 0u8..(s.as_of + 1u8) {
+                out.push(StudyAct.Publish { bucket: PubBucket.BeforeClose, pub_day: pd })
+                out.push(StudyAct.Publish { bucket: PubBucket.BetweenCloseAndCutoff, pub_day: pd })
+                out.push(StudyAct.Publish { bucket: PubBucket.AfterCutoff, pub_day: pd })
+                out.push(StudyAct.Publish { bucket: PubBucket.OnHoliday, pub_day: pd })
+            }
+        },
+        StudyPhase.Published => {
+            // Configure tradability and extra lag (0 normal, 3 exceeds MAX_ENTRY_LAG = 2).
+            out.push(StudyAct.ConfigureEntry { tradable: true, extra_lag: 0u8 })
+            out.push(StudyAct.ConfigureEntry { tradable: false, extra_lag: 0u8 })
+            out.push(StudyAct.ConfigureEntry { tradable: true, extra_lag: 3u8 })
+            out.push(StudyAct.AttemptEntry)
+        },
+        StudyPhase.Entered => {
+            out.push(StudyAct.EvaluateHorizon)
+        },
+        StudyPhase.Evaluated => {
+            out.push(StudyAct.ResetEvent)
+        },
+    }
+}
+
+pub fn study_step_with(s: StudyState, a: StudyAct, bug: Option<StudyBug>) -> Option<StudyState> {
+    match a {
+        StudyAct.AdvanceAsOf => {
+            if s.phase is StudyPhase.Idle && s.as_of + 1u8 < STUDY_SESSIONS {
+                .Some(StudyState {
+                    phase: s.phase,
+                    as_of: s.as_of + 1u8,
+                    hole_after: s.hole_after,
+                    pub_day: s.pub_day,
+                    bucket: s.bucket,
+                    day0: s.day0,
+                    digest_session: s.digest_session,
+                    entry_session: s.entry_session,
+                    extra_lag: s.extra_lag,
+                    entry_tradable: s.entry_tradable,
+                    entry_ok: s.entry_ok,
+                    car_active: s.car_active,
+                })
+            } else {
+                .None
+            }
+        },
+        StudyAct.SetHole { after } => {
+            let valid_after: bool = (after >= 1u8 && after <= 4u8) || after == STUDY_NO_HOLE
+            if s.phase is StudyPhase.Idle && valid_after && after != s.hole_after {
+                .Some(StudyState {
+                    phase: s.phase,
+                    as_of: s.as_of,
+                    hole_after: after,
+                    pub_day: s.pub_day,
+                    bucket: s.bucket,
+                    day0: s.day0,
+                    digest_session: s.digest_session,
+                    entry_session: s.entry_session,
+                    extra_lag: s.extra_lag,
+                    entry_tradable: s.entry_tradable,
+                    entry_ok: s.entry_ok,
+                    car_active: s.car_active,
+                })
+            } else {
+                .None
+            }
+        },
+        StudyAct.Publish { bucket, pub_day } => {
+            if !(s.phase is StudyPhase.Idle) || pub_day > s.as_of {
+                return .None
+            }
+            let d0: u8 = study_day0(pub_day, bucket)
+            let dig: u8 = study_digest_session(pub_day, bucket)
+            let ent: u8 = match bug {
+                .Some(StudyBug.EnterOnDigest) => {
+                    // BUG: allows entry on `digest_session` itself for BeforeClose reports
+                    // (pure 1-session look-ahead, distinct from `same-day-after-close`).
+                    if bucket is PubBucket.BeforeClose { dig } else { study_entry_session(dig, 0u8) }
+                },
+                .Some(StudyBug.SameDayAfterClose) => {
+                    if bucket is PubBucket.BetweenCloseAndCutoff { pub_day } else { study_entry_session(dig, 0u8) }
+                },
+                _ => study_entry_session(dig, 0u8),
+            }
+            let d0_bug: u8 = match bug {
+                .Some(StudyBug.SameDayAfterClose) => {
+                    if bucket is PubBucket.BetweenCloseAndCutoff { pub_day } else { d0 }
+                },
+                _ => d0,
+            }
+            .Some(StudyState {
+                phase: StudyPhase.Published,
+                as_of: s.as_of,
+                hole_after: s.hole_after,
+                pub_day,
+                bucket,
+                day0: d0_bug,
+                digest_session: dig,
+                entry_session: ent,
+                extra_lag: 0u8,
+                entry_tradable: true,
+                entry_ok: false,
+                car_active: false,
+            })
+        },
+        StudyAct.ConfigureEntry { tradable, extra_lag } => {
+            if !(s.phase is StudyPhase.Published) {
+                return .None
+            }
+            let ent: u8 = match bug {
+                .Some(StudyBug.EnterOnDigest) => {
+                    if s.bucket is PubBucket.BeforeClose { s.digest_session } else { study_entry_session(s.digest_session, extra_lag) }
+                },
+                .Some(StudyBug.SameDayAfterClose) => {
+                    if s.bucket is PubBucket.BetweenCloseAndCutoff { s.pub_day } else { study_entry_session(s.digest_session, extra_lag) }
+                },
+                _ => study_entry_session(s.digest_session, extra_lag),
+            }
+            .Some(StudyState {
+                phase: s.phase,
+                as_of: s.as_of,
+                hole_after: s.hole_after,
+                pub_day: s.pub_day,
+                bucket: s.bucket,
+                day0: s.day0,
+                digest_session: s.digest_session,
+                entry_session: ent,
+                extra_lag,
+                entry_tradable: tradable,
+                entry_ok: false,
+                car_active: false,
+            })
+        },
+        StudyAct.AttemptEntry => {
+            if !(s.phase is StudyPhase.Published) {
+                return .None
+            }
+            let in_bounds: bool = s.day0 <= s.as_of && s.entry_session <= s.as_of && s.entry_session < STUDY_SESSIONS
+            let same_seg: bool = study_segment(s.day0, s.hole_after) == study_segment(s.entry_session, s.hole_after)
+            let lag_ok: bool = s.entry_session >= s.day0 && (s.entry_session - s.day0) <= STUDY_MAX_ENTRY_LAG
+            let trad_ok: bool = match bug {
+                .Some(StudyBug.EnterUntradable) => true,
+                _ => s.entry_tradable,
+            }
+            let ok: bool = in_bounds && same_seg && lag_ok && trad_ok
+            .Some(StudyState {
+                phase: StudyPhase.Entered,
+                as_of: s.as_of,
+                hole_after: s.hole_after,
+                pub_day: s.pub_day,
+                bucket: s.bucket,
+                day0: s.day0,
+                digest_session: s.digest_session,
+                entry_session: s.entry_session,
+                extra_lag: s.extra_lag,
+                entry_tradable: s.entry_tradable,
+                entry_ok: ok,
+                car_active: false,
+            })
+        },
+        StudyAct.EvaluateHorizon => {
+            if !(s.phase is StudyPhase.Entered) {
+                return .None
+            }
+            let exit_s: u8 = s.entry_session + STUDY_HORIZON
+            let pit_ok: bool = match bug {
+                .Some(StudyBug.FutureHorizonLeak) => exit_s < STUDY_SESSIONS,
+                _ => exit_s <= s.as_of && exit_s < STUDY_SESSIONS,
+            }
+            let seg_ok: bool = match bug {
+                .Some(StudyBug.CrossHole) => true,
+                _ => study_segment(s.entry_session, s.hole_after) == study_segment(exit_s, s.hole_after),
+            }
+            let active: bool = s.entry_ok && pit_ok && seg_ok
+            .Some(StudyState {
+                phase: StudyPhase.Evaluated,
+                as_of: s.as_of,
+                hole_after: s.hole_after,
+                pub_day: s.pub_day,
+                bucket: s.bucket,
+                day0: s.day0,
+                digest_session: s.digest_session,
+                entry_session: s.entry_session,
+                extra_lag: s.extra_lag,
+                entry_tradable: s.entry_tradable,
+                entry_ok: s.entry_ok,
+                car_active: active,
+            })
+        },
+        StudyAct.ResetEvent => {
+            if !(s.phase is StudyPhase.Evaluated) {
+                return .None
+            }
+            .Some(StudyState {
+                phase: StudyPhase.Idle,
+                as_of: s.as_of,
+                hole_after: s.hole_after,
+                pub_day: 0u8,
+                bucket: PubBucket.BeforeClose,
+                day0: 0u8,
+                digest_session: 0u8,
+                entry_session: 0u8,
+                extra_lag: 0u8,
+                entry_tradable: true,
+                entry_ok: false,
+                car_active: false,
+            })
+        },
+    }
+}
+
+pub fn study_check_faults(s: StudyState) -> u8 {
+    if s.phase is StudyPhase.Idle {
+        return 0u8
+    }
+    let mask: u8 = 0u8
+
+    // 1. no_same_day_entry_after_close: BetweenCloseAndCutoff or AfterCutoff cannot have
+    //    day0 <= pub_day or entry_session <= pub_day.
+    let after_close: bool = s.bucket is PubBucket.BetweenCloseAndCutoff || s.bucket is PubBucket.AfterCutoff
+    if after_close {
+        if s.day0 <= s.pub_day || s.entry_session <= s.pub_day {
+            mask = mask | SFAULT_SAME_DAY_AFTER_CLOSE
+        }
+    }
+
+    // 2. entry_strictly_after_digest: zero look-ahead (reader trades only after digest).
+    if s.entry_ok && s.entry_session <= s.digest_session {
+        mask = mask | SFAULT_ENTRY_ON_DIGEST
+    }
+
+    // 3. point_in_time_as_of: no active event, entry, or CAR horizon ever exceeds as_of.
+    if s.pub_day > s.as_of {
+        mask = mask | SFAULT_PUB_AFTER_AS_OF
+    }
+    if s.entry_ok && (s.day0 > s.as_of || s.entry_session > s.as_of) {
+        mask = mask | SFAULT_ENTRY_AFTER_AS_OF
+    }
+    if s.car_active && (s.entry_session + STUDY_HORIZON > s.as_of) {
+        mask = mask | SFAULT_HORIZON_AFTER_AS_OF
+    }
+
+    // 4. no_hole_crossing: evaluated CAR window (entry, entry + H] stays in one segment.
+    if s.car_active {
+        let seg_e: u8 = study_segment(s.entry_session, s.hole_after)
+        let seg_x: u8 = study_segment(s.entry_session + STUDY_HORIZON, s.hole_after)
+        if seg_e != seg_x {
+            mask = mask | SFAULT_HOLE_CROSSING
+        }
+    }
+
+    // 5. entry_lag_and_tradable: active entry has 0 <= entry - day0 <= MAX_ENTRY_LAG & tradable.
+    if s.entry_ok {
+        if s.entry_session < s.day0 || (s.entry_session - s.day0) > STUDY_MAX_ENTRY_LAG {
+            mask = mask | SFAULT_ENTRY_LAG
+        }
+        if !s.entry_tradable {
+            mask = mask | SFAULT_ENTRY_UNTRADABLE
+        }
+    }
+
+    mask
+}

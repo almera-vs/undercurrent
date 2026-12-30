@@ -1,0 +1,271 @@
+namespace uc_quant
+
+/// Clustered percentile bootstrap result with optional CGM two-way variance scaling.
+@derive(Copy)
+pub struct BootCI {
+    pub mean: f64
+    pub lo: f64
+    pub hi: f64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PairKey {
+    a: u64
+    b: u64
+}
+
+@derive(Copy)
+priv struct Rng {
+    s0: u64
+    s1: u64
+    s2: u64
+    s3: u64
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    let z = state
+    let z1 = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EB
+    z2 ^ (z2 >> 31)
+}
+
+priv fn rng_seed(seed: u64) -> Rng {
+    let sm = seed
+    let s0 = splitmix64_next(mut sm)
+    let s1 = splitmix64_next(mut sm)
+    let s2 = splitmix64_next(mut sm)
+    let s3 = splitmix64_next(mut sm)
+    if s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 {
+        return Rng { s0: 1, s1: 0, s2: 0, s3: 0 }
+    }
+    Rng { s0: s0, s1: s1, s2: s2, s3: s3 }
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    let result = (r.s1 * 5).rotate_left(7) * 9
+    let t = r.s1 << 17
+    r.s2 ^= r.s0
+    r.s3 ^= r.s1
+    r.s1 ^= r.s2
+    r.s0 ^= r.s3
+    r.s2 ^= t
+    r.s3 = r.s3.rotate_left(45)
+    result
+}
+
+@overflow(wrap)
+priv fn rng_below(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0
+    }
+    let threshold = (0 - bound) % bound
+    loop {
+        let x = rng_next(mut r)
+        if x >= threshold {
+            break x % bound
+        }
+    }
+}
+
+priv fn encode_groups(raw: [i64]) -> (Vec<u64>, u64) {
+    let mapping: Map<i64, u64> = Map.new()
+    let codes: Vec<u64> = Vec.with_capacity(raw.len())
+    let next_id: u64 = 0
+    for i in 0..raw.len() {
+        let key = raw[i]
+        if mapping.lookup(key) is .Some(id) {
+            codes.push(id)
+        } else {
+            mapping.insert(key, next_id)
+            codes.push(next_id)
+            next_id += 1
+        }
+    }
+    (codes, next_id)
+}
+
+priv fn cr1_var(dev: [f64], codes: [u64], n_g: u64) -> f64 {
+    if n_g < 2 {
+        return std.f64.NAN
+    }
+    let scores: Vec<f64> = Vec.filled(n_g, 0.0)
+    for i in 0..dev.len() {
+        let c = codes[i]
+        scores[c] += dev[i]
+    }
+    let sum_sq: f64 = 0.0
+    for c in 0..n_g {
+        let sc = scores[c]
+        sum_sq += sc * sc
+    }
+    let gf = n_g.to_f64()
+    (gf / (gf - 1.0)) * sum_sq
+}
+
+priv fn cr1_var_pairs(dev: [f64], c1: [u64], c2: [u64]) -> f64 {
+    let scores: Map<PairKey, f64> = Map.new()
+    for i in 0..dev.len() {
+        let pk = PairKey { a: c1[i], b: c2[i] }
+        let cur = scores.lookup(pk) ?? 0.0
+        scores.insert(pk, cur + dev[i])
+    }
+    let g12 = scores.len()
+    if g12 < 2 {
+        return std.f64.NAN
+    }
+    let sum_sq: f64 = 0.0
+    scores.for_each { _, sc =>
+        sum_sq += sc * sc
+    }
+    let gf = g12.to_f64()
+    (gf / (gf - 1.0)) * sum_sq
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn linear_quantile(sorted: [f64], q: f64) -> f64 {
+    let m = sorted.len()
+    if m == 0 {
+        return std.f64.NAN
+    }
+    if m == 1 {
+        return sorted[0]
+    }
+    let pos = q * (m - 1).to_f64()
+    let lo_f = std.f64.floor(pos)
+    let lo_i = lo_f.to_u64()
+    let hi_i = if lo_i + 1 < m { lo_i + 1 } else { lo_i }
+    let frac = pos - lo_f
+    sorted[lo_i] + frac * (sorted[hi_i] - sorted[lo_i])
+}
+
+/// Compute a clustered percentile bootstrap CI of the mean with optional CGM two-way scaling.
+///
+/// Mirrors `undercurrent.study.bootstrap_ci_clustered` and `_two_way_scale`. Uses a
+/// deterministic SplitMix64-seeded xoshiro256** PRNG and draws `G` uniform cluster indices
+/// per resample (exact equivalent of `Multinomial(G, 1/G)` in `O(G)` time per draw).
+/// Dense cluster remapping ensures empty unused cluster IDs do not distort CR1 variances or
+/// resample weights, matching `study._codes`.
+pub fn clustered_bootstrap_ci(
+    values: [f64],
+    g1: [i64],
+    n_g1: u64,
+    g2: [i64],
+    n_g2: u64,
+    use_g2: bool,
+    draws: u64,
+    alpha: f64,
+    seed: u64
+) -> BootCI {
+    let n = values.len()
+    let nan_ci = BootCI { mean: std.f64.NAN, lo: std.f64.NAN, hi: std.f64.NAN }
+    if n == 0 || draws == 0 || !(alpha > 0.0 && alpha < 1.0) {
+        return nan_ci
+    }
+    if g1.len() != n || (use_g2 && g2.len() != n) {
+        return nan_ci
+    }
+    let total: f64 = 0.0
+    for i in 0..n {
+        let x = values[i]
+        if !std.f64.is_finite(x) {
+            return nan_ci
+        }
+        total += x
+    }
+    let center = total / n.to_f64()
+    if !std.f64.is_finite(center) {
+        return nan_ci
+    }
+    if n < 2 || n_g1 == 0 || (use_g2 && n_g2 == 0) {
+        return BootCI { mean: center, lo: std.f64.NAN, hi: std.f64.NAN }
+    }
+
+    let (codes1, k1) = encode_groups(g1)
+    let use_codes2: bool = false
+    let scale: f64 = 1.0
+    let codes2: Vec<u64> = []
+    let k2: u64 = 0
+
+    if use_g2 {
+        let (c2, count2) = encode_groups(g2)
+        codes2 = c2
+        k2 = count2
+        if k1 >= 2 && k2 >= 2 {
+            let dev: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n {
+                dev.push(values[i] - center)
+            }
+            let v1 = cr1_var(dev, codes1, k1)
+            let v2 = cr1_var(dev, codes2, k2)
+            let v12 = cr1_var_pairs(dev, codes1, codes2)
+            let two_way = v1 + v2 - v12
+            let v_cgm = if two_way > 0.0 {
+                two_way
+            } else {
+                std.f64.max(v1, v2)
+            }
+            if v1 >= v2 && v1 > 0.0 {
+                scale = std.f64.sqrt(v_cgm / v1)
+            } else if v2 > 0.0 {
+                use_codes2 = true
+                scale = std.f64.sqrt(v_cgm / v2)
+            }
+        }
+    }
+
+    let g = if use_codes2 { k2 } else { k1 }
+    if g == 0 {
+        return BootCI { mean: center, lo: std.f64.NAN, hi: std.f64.NAN }
+    }
+    let cluster_sum: Vec<f64> = Vec.filled(g, 0.0)
+    let cluster_cnt: Vec<u64> = Vec.filled(g, 0)
+    if use_codes2 {
+        for i in 0..n {
+            let c = codes2[i]
+            cluster_sum[c] += values[i]
+            cluster_cnt[c] += 1
+        }
+    } else {
+        for i in 0..n {
+            let c = codes1[i]
+            cluster_sum[c] += values[i]
+            cluster_cnt[c] += 1
+        }
+    }
+
+    let rng = rng_seed(seed)
+    let means: Vec<f64> = Vec.with_capacity(draws)
+    for _ in 0..draws {
+        let w_sum: f64 = 0.0
+        let w_cnt: u64 = 0
+        for _ in 0..g {
+            let c = rng_below(mut rng, g)
+            w_sum += cluster_sum[c]
+            w_cnt += cluster_cnt[c]
+        }
+        let m = w_sum / w_cnt.to_f64()
+        let adj = if use_g2 {
+            center + (m - center) * scale
+        } else {
+            m
+        }
+        means.push(adj)
+    }
+
+    means.sort_unstable_by(cmp_f64)
+    let lo = linear_quantile(means, alpha * 0.5)
+    let hi = linear_quantile(means, 1.0 - alpha * 0.5)
+    BootCI { mean: center, lo: lo, hi: hi }
+}

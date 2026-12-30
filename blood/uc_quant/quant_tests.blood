@@ -1,0 +1,535 @@
+namespace uc_quant
+
+// Deterministic LCG helper returning a uniform value in [-1.0, 1.0].
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn lcg_unit(state: u64) -> f64 {
+    let top = (state >> 11).to_f64()
+    let denom = 9007199254740992.0
+    (top / denom) * 2.0 - 1.0
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn make_clustering_returns(n: u64, seed: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let st = seed
+    for i in 0..n {
+        let st1 = lcg_next(st)
+        st = st1
+        let z = lcg_unit(st)
+        let phase = (i / 40) % 2
+        let vol = if phase == 0 { 0.01 } else { 0.045 }
+        out.push(z * vol)
+    }
+    out
+}
+
+test "garch fit and filter on volatility clustering series" {
+    let n: u64 = 400
+    let ret = make_clustering_returns(n, 42)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    let empty_rv: Vec<f64> = []
+    let floor = 0.000025
+
+    let fit = fit_garch_stock(ret, seg, empty_rv, false, 0, n, floor)
+    assert fit.fitted
+    assert fit.alpha > 0.0
+    assert fit.beta > 0.0
+    assert fit.alpha + fit.beta < 1.0
+    assert fit.target > floor
+    assert fit.weight == 0.0
+    assert fit.rv_scale == 1.0
+
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    garch_filter_stock(ret, seg, empty_rv, false, fit, 0, n, floor, mut out.slice_mut(0, n))
+    for i in 0..n {
+        assert std.f64.is_finite(out[i])
+        assert out[i] >= floor
+    }
+
+    // Verify shock response: inject a large shock at index 100 and check h jumps up.
+    let shocked = ret.clone()
+    shocked[100] = 0.25
+    let out_shock: Vec<f64> = Vec.filled(n, 0.0)
+    garch_filter_stock(shocked, seg, empty_rv, false, fit, 0, n, floor, mut out_shock.slice_mut(0, n))
+    assert out_shock[100] > out[100]
+}
+
+test "garch segment reset restores target variance" {
+    let n: u64 = 320
+    let ret = make_clustering_returns(n, 101)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    for i in 280..n {
+        seg[i] = 1
+    }
+    let shocked = ret.clone()
+    shocked[279] = 0.40
+    let empty_rv: Vec<f64> = []
+    let floor = 0.000025
+
+    let fit = fit_garch_stock(ret, seg, empty_rv, false, 0, n, floor)
+    assert fit.fitted
+
+    let out_base: Vec<f64> = Vec.filled(n, 0.0)
+    let out_shock: Vec<f64> = Vec.filled(n, 0.0)
+    garch_filter_stock(ret, seg, empty_rv, false, fit, 0, n, floor, mut out_base.slice_mut(0, n))
+    garch_filter_stock(shocked, seg, empty_rv, false, fit, 0, n, floor, mut out_shock.slice_mut(0, n))
+
+    // Shock elevates variance before the break, then segment reset erases it.
+    assert out_shock[279] > out_base[279]
+    assert approx_eq(out_shock[280], out_base[280], 1e-12)
+    assert out_shock[279] > out_shock[280]
+}
+
+test "garch fewer than 250 returns yields fitted false and NaN filter" {
+    let n: u64 = 200
+    let ret = make_clustering_returns(n, 7)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    let empty_rv: Vec<f64> = []
+    let floor = 0.000025
+
+    let fit = fit_garch_stock(ret, seg, empty_rv, false, 0, n, floor)
+    assert !fit.fitted
+    assert std.f64.is_nan(fit.alpha)
+
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    garch_filter_stock(ret, seg, empty_rv, false, fit, 0, n, floor, mut out.slice_mut(0, n))
+    for i in 0..n {
+        assert std.f64.is_nan(out[i])
+    }
+
+    // Also verify 260 sessions with 15 NaNs (245 valid returns < 250).
+    let n2: u64 = 260
+    let ret2 = make_clustering_returns(n2, 9)
+    for i in 0..15 {
+        ret2[i] = std.f64.NAN
+    }
+    let seg2: Vec<i64> = Vec.filled(n2, 0)
+    let fit2 = fit_garch_stock(ret2, seg2, empty_rv, false, 0, n2, floor)
+    assert !fit2.fitted
+
+    // Flat zero returns have target <= floor and must not fit.
+    let n3: u64 = 300
+    let ret3: Vec<f64> = Vec.filled(n3, 0.0)
+    let seg3: Vec<i64> = Vec.filled(n3, 0)
+    let fit3 = fit_garch_stock(ret3, seg3, empty_rv, false, 0, n3, floor)
+    assert !fit3.fitted
+}
+
+test "garch with range variance via ffi export" {
+    let n: u64 = 320
+    let ret = make_clustering_returns(n, 55)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    let rv: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r2 = ret[i] * ret[i]
+        rv.push(0.5 * r2 + 0.0001)
+    }
+    let floor = 0.000025
+    let out_h: Vec<f64> = Vec.filled(n, 0.0)
+    let out_params: Vec<f64> = Vec.filled(6, 0.0)
+
+    let rc = uc_garch_fit_filter(
+        ret, seg, rv, 1, 0, 260, n, floor,
+        mut out_h.slice_mut(0, n),
+        mut out_params.slice_mut(0, 6),
+    )
+    assert rc == 0
+    assert out_params[0] == 1.0
+    assert out_params[1] > 0.0
+    assert out_params[2] > 0.0
+    assert out_params[3] > floor
+    assert out_params[4] == 0.0 || out_params[4] == 0.5 || out_params[4] == 1.0
+    assert std.f64.is_finite(out_params[5]) && out_params[5] > 0.0
+    for i in 0..n {
+        assert std.f64.is_finite(out_h[i])
+        assert out_h[i] >= floor
+    }
+}
+
+test "ewma warmup floor missing returns and segment reset" {
+    let n: u64 = 50
+    let ret: Vec<f64> = Vec.filled(n, 0.02)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    for i in 25..n {
+        ret[i] = 0.001
+        seg[i] = 1
+    }
+    let floor = 0.000025
+    let out: Vec<f64> = Vec.filled(n, 0.0)
+    let rc = uc_ewma_filter(ret, seg, floor, mut out.slice_mut(0, n))
+    assert rc == 0
+
+    // First 19 observations are warm-up NaNs; 20th equals mean square 0.0004.
+    for i in 0..19 {
+        assert std.f64.is_nan(out[i])
+    }
+    assert approx_eq(out[19], 0.0004, 1e-12)
+    for i in 20..25 {
+        assert approx_eq(out[i], 0.0004, 1e-12)
+    }
+
+    // Segment break at 25 clears warm-up; next 19 observations are NaN.
+    for i in 25..44 {
+        assert std.f64.is_nan(out[i])
+    }
+    // 20th observation of segment 1 has 0.001^2 = 1e-6 < floor, clamped to floor.
+    for i in 44..n {
+        assert approx_eq(out[i], floor, 1e-12)
+    }
+
+    // Missing returns during warm-up do not count toward 20; after warm-up keep h.
+    let m: u64 = 25
+    let ret_m: Vec<f64> = Vec.filled(m, 0.03)
+    ret_m[5] = std.f64.NAN
+    ret_m[23] = std.f64.NAN
+    let seg_m: Vec<i64> = Vec.filled(m, 0)
+    let out_m: Vec<f64> = Vec.filled(m, 0.0)
+    ewma_filter_stock(ret_m, seg_m, floor, mut out_m.slice_mut(0, m))
+    for i in 0..20 {
+        assert std.f64.is_nan(out_m[i])
+    }
+    assert approx_eq(out_m[20], 0.0009, 1e-12)
+    assert approx_eq(out_m[23], out_m[22], 1e-12)
+}
+
+test "kalman recovers synthetic betas and respects warmup and segment reset" {
+    let n: u64 = 200
+    let true_b0 = 1.3
+    let true_b1 = -0.5
+
+    let f0: Vec<f64> = Vec.with_capacity(n)
+    let f1: Vec<f64> = Vec.with_capacity(n)
+    let ret: Vec<f64> = Vec.with_capacity(n)
+    let h_pred: Vec<f64> = Vec.filled(n, 0.0003)
+    let hf0: Vec<f64> = Vec.filled(n, 0.0001)
+    let hf1: Vec<f64> = Vec.filled(n, 0.000004)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    for i in 150..n {
+        seg[i] = 1
+    }
+
+    let st0: u64 = 12345
+    let st1: u64 = 67890
+    let st2: u64 = 99991
+    for _ in 0..n {
+        st0 = lcg_next(st0)
+        st1 = lcg_next(st1)
+        st2 = lcg_next(st2)
+        let x0 = lcg_unit(st0) * 0.018
+        let x1 = lcg_unit(st1) * 0.006
+        let eps = lcg_unit(st2) * 0.0005
+        f0.push(x0)
+        f1.push(x1)
+        ret.push(true_b0 * x0 + true_b1 * x1 + eps)
+    }
+
+    let b0: Vec<f64> = Vec.filled(n, 0.0)
+    let b1: Vec<f64> = Vec.filled(n, 0.0)
+    let v: Vec<f64> = Vec.filled(n, 0.0)
+    let s: Vec<f64> = Vec.filled(n, 0.0)
+    let ll = 0.0
+
+    let rc = uc_kalman_run(
+        ret, h_pred, f0, f1, hf0, hf1, seg,
+        0.005, 5.0, 0.0, 0, n,
+        mut b0.slice_mut(0, n),
+        mut b1.slice_mut(0, n),
+        mut v.slice_mut(0, n),
+        mut s.slice_mut(0, n),
+        mut ll,
+    )
+    assert rc == 0
+    assert std.f64.is_finite(ll)
+
+    // WARMUP = 60: reported only when nobs > 60 (first reported index is 60).
+    for i in 0..60 {
+        assert std.f64.is_nan(b0[i])
+        assert std.f64.is_nan(b1[i])
+        assert std.f64.is_nan(v[i])
+        assert std.f64.is_nan(s[i])
+    }
+
+    // By end of segment 0 (index 149), both betas converge close to ground truth.
+    assert std.f64.is_finite(b0[149])
+    assert std.f64.is_finite(b1[149])
+    assert std.f64.is_finite(v[149])
+    assert std.f64.is_finite(s[149]) && s[149] > 0.0
+    assert approx_eq(b0[149], true_b0, 0.1)
+    assert approx_eq(b1[149], true_b1, 0.15)
+
+    // Segment reset at 150 leaves only 50 sessions <= WARMUP: all NaN.
+    for i in 150..n {
+        assert std.f64.is_nan(b0[i])
+        assert std.f64.is_nan(b1[i])
+        assert std.f64.is_nan(v[i])
+        assert std.f64.is_nan(s[i])
+    }
+}
+
+test "kalman ffi export matches direct call on subrange" {
+    let n: u64 = 120
+    let f0: Vec<f64> = Vec.with_capacity(n)
+    let f1: Vec<f64> = Vec.with_capacity(n)
+    let ret: Vec<f64> = Vec.with_capacity(n)
+    let h_pred: Vec<f64> = Vec.filled(n, 0.0004)
+    let hf0: Vec<f64> = Vec.filled(n, 0.0001)
+    let hf1: Vec<f64> = Vec.filled(n, 0.00001)
+    let seg: Vec<i64> = Vec.filled(n, 0)
+    let st: u64 = 314159
+    for _ in 0..n {
+        st = lcg_next(st)
+        let x0 = lcg_unit(st) * 0.015
+        st = lcg_next(st)
+        let x1 = lcg_unit(st) * 0.004
+        f0.push(x0)
+        f1.push(x1)
+        ret.push(1.1 * x0 - 0.3 * x1)
+    }
+
+    let lo: u64 = 10
+    let hi: u64 = 110
+    let span = hi - lo
+    let b0_a: Vec<f64> = Vec.filled(span, 0.0)
+    let b1_a: Vec<f64> = Vec.filled(span, 0.0)
+    let v_a: Vec<f64> = Vec.filled(span, 0.0)
+    let s_a: Vec<f64> = Vec.filled(span, 0.0)
+    let ll_a = kalman_filter_stock(
+        ret, h_pred, f0, f1, hf0, hf1, seg,
+        0.005, 5.0, 0.2, lo, hi,
+        mut b0_a.slice_mut(0, span),
+        mut b1_a.slice_mut(0, span),
+        mut v_a.slice_mut(0, span),
+        mut s_a.slice_mut(0, span),
+    )
+
+    let b0_b: Vec<f64> = Vec.filled(span, 0.0)
+    let b1_b: Vec<f64> = Vec.filled(span, 0.0)
+    let v_b: Vec<f64> = Vec.filled(span, 0.0)
+    let s_b: Vec<f64> = Vec.filled(span, 0.0)
+    let ll_b = 0.0
+    let rc = uc_kalman_run(
+        ret, h_pred, f0, f1, hf0, hf1, seg,
+        0.005, 5.0, 0.2, lo, hi,
+        mut b0_b.slice_mut(0, span),
+        mut b1_b.slice_mut(0, span),
+        mut v_b.slice_mut(0, span),
+        mut s_b.slice_mut(0, span),
+        mut ll_b,
+    )
+    assert rc == 0
+    assert approx_eq(ll_a, ll_b, 1e-12)
+    for i in 0..span {
+        if std.f64.is_nan(b0_a[i]) {
+            assert std.f64.is_nan(b0_b[i])
+        } else {
+            assert approx_eq(b0_a[i], b0_b[i], 1e-12)
+            assert approx_eq(b1_a[i], b1_b[i], 1e-12)
+            assert approx_eq(v_a[i], v_b[i], 1e-12)
+            assert approx_eq(s_a[i], s_b[i], 1e-12)
+        }
+    }
+}
+
+test "bootstrap ci brackets mean is deterministic and widens for intra-month correlation" {
+    // 10 stocks x 10 months = 100 observations.
+    // Every stock in the same month shares a large common shift, inducing strong
+    // positive correlation along g2 while g1 (stock) means cancel out.
+    let n_stocks: u64 = 10
+    let n_months: u64 = 10
+    let n = n_stocks * n_months
+    let values: Vec<f64> = Vec.with_capacity(n)
+    let g1: Vec<i64> = Vec.with_capacity(n)
+    let g2: Vec<i64> = Vec.with_capacity(n)
+    for m in 0..n_months {
+        let month_shock = if m % 2 == 0 { 0.12 } else { -0.10 }
+        for s in 0..n_stocks {
+            let tiny = (s.to_f64() - 4.5) * 0.001
+            values.push(month_shock + tiny)
+            g1.push(s.to_i64())
+            g2.push(m.to_i64())
+        }
+    }
+
+    let stats1_a: Vec<f64> = Vec.filled(3, 0.0)
+    let stats1_b: Vec<f64> = Vec.filled(3, 0.0)
+    let empty_g2: Vec<i64> = []
+    let rc_a = uc_bootstrap_ci(
+        values, g1, n_stocks, empty_g2, 0, 0, 500, 0.05, 1337,
+        mut stats1_a.slice_mut(0, 3),
+    )
+    let rc_b = uc_bootstrap_ci(
+        values, g1, n_stocks, empty_g2, 0, 0, 500, 0.05, 1337,
+        mut stats1_b.slice_mut(0, 3),
+    )
+    assert rc_a == 0 && rc_b == 0
+    assert stats1_a[0] == stats1_b[0]
+    assert stats1_a[1] == stats1_b[1]
+    assert stats1_a[2] == stats1_b[2]
+    assert stats1_a[1] <= stats1_a[0] && stats1_a[0] <= stats1_a[2]
+
+    // Two-way CGM bootstrap must produce a strictly wider CI than stock-only.
+    let stats2: Vec<f64> = Vec.filled(3, 0.0)
+    let rc2 = uc_bootstrap_ci(
+        values, g1, n_stocks, g2, n_months, 1, 500, 0.05, 1337,
+        mut stats2.slice_mut(0, 3),
+    )
+    assert rc2 == 0
+    assert stats2[1] <= stats2[0] && stats2[0] <= stats2[2]
+    let width1 = stats1_a[2] - stats1_a[1]
+    let width2 = stats2[2] - stats2[1]
+    assert width2 > width1 * 3.0
+}
+
+test "ffi bounds validation returns minus one without trapping" {
+    let r4: Vec<f64> = Vec.filled(4, 0.01)
+    let r3: Vec<f64> = Vec.filled(3, 0.01)
+    let s4: Vec<i64> = Vec.filled(4, 0)
+    let s3: Vec<i64> = Vec.filled(3, 0)
+    let empty_f: Vec<f64> = []
+    let empty_i: Vec<i64> = []
+    let out4: Vec<f64> = Vec.filled(4, 0.0)
+    let out2: Vec<f64> = Vec.filled(2, 0.0)
+    let p6: Vec<f64> = Vec.filled(6, 0.0)
+    let p5: Vec<f64> = Vec.filled(5, 0.0)
+    let floor = 0.000025
+
+    // uc_garch_fit_filter checks
+    assert uc_garch_fit_filter(r4, s3, empty_f, 0, 0, 4, 4, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 3, 2, 4, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 5, 4, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 4, 5, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 3, 4, 2, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, r3, 1, 0, 4, 4, floor, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 4, 4, floor, mut out2.slice_mut(0, 2), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 4, 4, floor, mut out4.slice_mut(0, 4), mut p5.slice_mut(0, 5)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 4, 4, -1.0, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+    assert uc_garch_fit_filter(r4, s4, empty_f, 0, 0, 4, 4, std.f64.NAN, mut out4.slice_mut(0, 4), mut p6.slice_mut(0, 6)) == -1
+
+    // uc_ewma_filter checks
+    assert uc_ewma_filter(r4, s3, floor, mut out4.slice_mut(0, 4)) == -1
+    assert uc_ewma_filter(r4, s4, floor, mut out2.slice_mut(0, 2)) == -1
+    assert uc_ewma_filter(r4, s4, -0.01, mut out4.slice_mut(0, 4)) == -1
+    assert uc_ewma_filter(r4, s4, std.f64.INFINITY, mut out4.slice_mut(0, 4)) == -1
+
+    // uc_kalman_run checks
+    let b0: Vec<f64> = Vec.filled(4, 0.0)
+    let b1: Vec<f64> = Vec.filled(4, 0.0)
+    let v: Vec<f64> = Vec.filled(4, 0.0)
+    let s: Vec<f64> = Vec.filled(4, 0.0)
+    let ll = 0.0
+    assert uc_kalman_run(r4, r4, r4, r4, r4, r4, s4, 0.005, 5.0, 0.0, 3, 2, mut b0.slice_mut(0, 4), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+    assert uc_kalman_run(r3, r4, r4, r4, r4, r4, s4, 0.005, 5.0, 0.0, 0, 4, mut b0.slice_mut(0, 4), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+    assert uc_kalman_run(r4, r4, r4, r4, r4, r4, s3, 0.005, 5.0, 0.0, 0, 4, mut b0.slice_mut(0, 4), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+    assert uc_kalman_run(r4, r4, r4, r4, r4, r4, s4, 0.005, 5.0, 0.0, 0, 4, mut out2.slice_mut(0, 2), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+    assert uc_kalman_run(r4, r4, r4, r4, r4, r4, s4, -0.1, 5.0, 0.0, 0, 4, mut b0.slice_mut(0, 4), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+    assert uc_kalman_run(r4, r4, r4, r4, r4, r4, s4, 0.005, 5.0, std.f64.NAN, 0, 4, mut b0.slice_mut(0, 4), mut b1.slice_mut(0, 4), mut v.slice_mut(0, 4), mut s.slice_mut(0, 4), mut ll) == -1
+
+    // uc_bootstrap_ci checks
+    let st3: Vec<f64> = Vec.filled(3, 0.0)
+    let st2: Vec<f64> = Vec.filled(2, 0.0)
+    let bad_g: Vec<i64> = [0, 1, 2, 0]
+    let neg_g: Vec<i64> = [0, -1, 0, 0]
+    assert uc_bootstrap_ci(r4, s3, 2, empty_i, 0, 0, 100, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, empty_i, 0, 0, 100, 0.05, 1, mut st2.slice_mut(0, 2)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, empty_i, 0, 0, 0, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, empty_i, 0, 0, 100, 0.0, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, empty_i, 0, 0, 100, 1.0, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, empty_i, 0, 0, 100, std.f64.NAN, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, s3, 2, 1, 100, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, bad_g, 2, empty_i, 0, 0, 100, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, neg_g, 2, empty_i, 0, 0, 100, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+    assert uc_bootstrap_ci(r4, s4, 2, bad_g, 2, 1, 100, 0.05, 1, mut st3.slice_mut(0, 3)) == -1
+}
+
+test "prop ewma and garch outputs respect floor and finiteness" (seed: u64, mut random: std.Tape) {
+    let long_case = random.bool()
+    let n = if long_case {
+        random.uint_span(260, 320)
+    } else {
+        random.uint_span(0, 80)
+    }
+    let floor_idx = random.pick(3)
+    let floor = if floor_idx == 0 {
+        0.000001
+    } else if floor_idx == 1 {
+        0.000025
+    } else {
+        0.0001
+    }
+
+    let ret: Vec<f64> = Vec.with_capacity(n)
+    let seg: Vec<i64> = Vec.with_capacity(n)
+    let cur_seg: i64 = 0
+    for _ in 0..n {
+        if random.pick(25) == 0 {
+            cur_seg += 1
+        }
+        seg.push(cur_seg)
+        let kind = random.pick(20)
+        if kind == 0 {
+            ret.push(std.f64.NAN)
+        } else if kind == 1 {
+            ret.push(0.0)
+        } else if kind == 2 {
+            let sgn = if random.bool() { 1.0 } else { -1.0 }
+            ret.push(sgn * 0.5)
+        } else {
+            let raw = random.int_span(-500, 500)
+            ret.push(raw.to_f64() * 0.0001)
+        }
+    }
+
+    let empty_rv: Vec<f64> = []
+    let ew_out: Vec<f64> = Vec.filled(n, 0.0)
+    ewma_filter_stock(ret, seg, floor, mut ew_out.slice_mut(0, n))
+    assert ew_out.len() == n
+    for i in 0..n {
+        let h = ew_out[i]
+        assert std.f64.is_nan(h) || (std.f64.is_finite(h) && h >= floor && h >= 0.0)
+    }
+
+    let fit = fit_garch_stock(ret, seg, empty_rv, false, 0, n, floor)
+    let g_out: Vec<f64> = Vec.filled(n, 0.0)
+    garch_filter_stock(ret, seg, empty_rv, false, fit, 0, n, floor, mut g_out.slice_mut(0, n))
+    assert g_out.len() == n
+    assert !fit.fitted || (std.f64.is_finite(fit.target) && fit.target > floor)
+    for i in 0..n {
+        let h = g_out[i]
+        assert std.f64.is_nan(h) || (std.f64.is_finite(h) && h >= floor && h >= 0.0)
+    }
+}
+
+test "prop bootstrap lo le hi for finite clustered observations" (seed: u64, mut random: std.Tape) {
+    let n = random.uint_span(4, 48)
+    let n_g1 = random.uint_span(2, 10)
+    let n_g2 = random.uint_span(2, 8)
+    let use_g2 = if random.bool() { 1 } else { 0 }
+
+    let values: Vec<f64> = Vec.with_capacity(n)
+    let g1: Vec<i64> = Vec.with_capacity(n)
+    let g2: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let raw = random.int_span(-1000, 1000)
+        values.push(raw.to_f64() * 0.01)
+        g1.push(random.pick(n_g1).to_i64())
+        g2.push(random.pick(n_g2).to_i64())
+    }
+
+    let out_stats: Vec<f64> = Vec.filled(3, 0.0)
+    let rc = uc_bootstrap_ci(
+        values, g1, n_g1, g2, n_g2, use_g2, 200, 0.05, seed + 1,
+        mut out_stats.slice_mut(0, 3),
+    )
+    assert rc == 0
+    assert std.f64.is_finite(out_stats[0])
+    assert std.f64.is_finite(out_stats[1])
+    assert std.f64.is_finite(out_stats[2])
+    assert out_stats[1] <= out_stats[2]
+}

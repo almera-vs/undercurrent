@@ -1,0 +1,573 @@
+namespace uc_verify
+
+// Finite-state verification model of `src/undercurrent/basket.py`.
+//
+// Scales the weekly equal-weighted rank-band hysteresis basket while preserving every
+// structural rule:
+// - `BASKET_UNIVERSE = 6` stocks (`0..6`)
+// - `BASKET_N = 3` target names held
+// - `BASKET_KEEP = 4` rank-band hysteresis threshold (`rank < KEEP` stays if eligible)
+// - `BASKET_MAX_PER_SECTOR = 2` cap per GPW sector group (with fallback pass when too few
+//   distinct sectors remain to reach `min(N, eligible_count)`)
+// - Integer basis-point weights summing exactly to `10000` bps (`9999` + remainder handled
+//   explicitly via integer bps check `sum == 10000` for `k = 1, 2, 3`, modeling exact `1/k`
+//   equal weighting; `3 * 3333 + 1 == 10000` or exact rational `k * (1/k) == 1`)
+// - Static sector map `[0, 0, 0, 1, 1, 2]`: sector 0 has 3 stocks so top-3 sector-0 rankings
+//   trigger both the `MAX_PER_SECTOR = 2` cap AND (when sectors 1 & 2 are delisted) the
+//   fallback pass.
+
+pub const BASKET_UNIVERSE: u8 = 6u8
+pub const BASKET_N: u8 = 3u8
+pub const BASKET_KEEP: u8 = 4u8
+pub const BASKET_MAX_PER_SECTOR: u8 = 2u8
+pub const BASKET_RANK_PROFILES: u8 = 6u8
+pub const BASKET_FULL_ELIG: u8 = 63u8
+
+/// Fault bitflags recorded during a rebalance transition so transition-level invariants
+/// (hysteresis, turnover bound, non-negative cost, exact equal weights) are exhaustively
+/// audited by `Model.check` without multiplying state space with history fields.
+pub const FAULT_WEIGHTS: u8 = 1u8
+pub const FAULT_TURNOVER: u8 = 2u8
+pub const FAULT_COST: u8 = 4u8
+pub const FAULT_HYSTERESIS: u8 = 8u8
+pub const FAULT_SIZE_EXACT: u8 = 16u8
+pub const FAULT_INELIGIBLE_HELD: u8 = 32u8
+pub const FAULT_SECTOR_CAP: u8 = 64u8
+
+/// Static GPW sector assignment: `[0, 0, 0, 1, 1, 2]`.
+pub fn basket_sector(stock: u8) -> u8 {
+    if stock < 3u8 {
+        0u8
+    } else if stock < 5u8 {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+/// Curated round-trip cost in basis points per stock (always strictly positive, 120..220 bps).
+pub fn basket_stock_cost_bps(stock: u8) -> u64 {
+    match stock {
+        0u8 => 120u64,
+        1u8 => 140u64,
+        2u8 => 160u64,
+        3u8 => 180u64,
+        4u8 => 200u64,
+        _ => 220u64,
+    }
+}
+
+pub fn basket_bit(stock: u8) -> u8 {
+    1u8 << stock
+}
+
+pub fn basket_has(mask: u8, stock: u8) -> bool {
+    (mask & basket_bit(stock)) != 0u8
+}
+
+pub fn basket_popcount(mask: u8) -> u8 {
+    let count: u8 = 0u8
+    for i: u8 in 0u8..BASKET_UNIVERSE {
+        if basket_has(mask, i) { count += 1u8 }
+    }
+    count
+}
+
+/// Returns the `pos`-th best-ranked stock (`0..6`) for rank profile `rank_id`.
+///
+/// Profiles cover every structural regime:
+/// - `0`: `[0, 1, 2, 3, 4, 5]` — sector-0 concentration stress (top 3 all sector 0)
+/// - `1`: `[0, 3, 1, 4, 2, 5]` — diversified interleaved ordering
+/// - `2`: `[5, 4, 3, 2, 1, 0]` — full reversal (churn / turnover stress)
+/// - `3`: `[3, 4, 5, 0, 1, 2]` — sectors 1 & 2 lead, sector 0 sits in KEEP/drop band
+/// - `4`: `[1, 2, 4, 0, 5, 3]` — stock 0 slips into KEEP (`rank 3`), stock 3 exits KEEP
+/// - `5`: `[0, 1, 5, 2, 3, 4]` — sector 0 occupies ranks 0, 1, and KEEP boundary 3
+pub fn basket_order_at(rank_id: u8, pos: u8) -> u8 {
+    match rank_id {
+        0u8 => pos,
+        1u8 => match pos {
+            0u8 => 0u8,
+            1u8 => 3u8,
+            2u8 => 1u8,
+            3u8 => 4u8,
+            4u8 => 2u8,
+            _ => 5u8,
+        },
+        2u8 => 5u8 - pos,
+        3u8 => (pos + 3u8) % 6u8,
+        4u8 => match pos {
+            0u8 => 1u8,
+            1u8 => 2u8,
+            2u8 => 4u8,
+            3u8 => 0u8,
+            4u8 => 5u8,
+            _ => 3u8,
+        },
+        _ => match pos {
+            0u8 => 0u8,
+            1u8 => 1u8,
+            2u8 => 5u8,
+            3u8 => 2u8,
+            4u8 => 3u8,
+            _ => 4u8,
+        },
+    }
+}
+
+/// Rank (`0..6`) among eligible stocks only (matches `choose()` building `order` from
+/// eligible `stocks` sorted by `-expected`). Returns `BASKET_KEEP` (sentinel) if ineligible.
+pub fn basket_eligible_rank(elig: u8, rank_id: u8, stock: u8) -> u8 {
+    if !basket_has(elig, stock) {
+        return BASKET_KEEP
+    }
+    let r: u8 = 0u8
+    for pos: u8 in 0u8..BASKET_UNIVERSE {
+        let s: u8 = basket_order_at(rank_id, pos)
+        if basket_has(elig, s) {
+            if s == stock {
+                return r
+            }
+            r += 1u8
+        }
+    }
+    BASKET_KEEP
+}
+
+/// How many stocks from `sec` are currently set in `mask`.
+pub fn basket_sector_count(mask: u8, sec: u8) -> u8 {
+    let count: u8 = 0u8
+    for s: u8 in 0u8..BASKET_UNIVERSE {
+        if basket_has(mask, s) && basket_sector(s) == sec {
+            count += 1u8
+        }
+    }
+    count
+}
+
+/// Whether `min(N, eligible_count)` stocks can be selected without exceeding `MAX_PER_SECTOR`
+/// in any single sector.
+pub fn basket_cap_feasible(elig: u8) -> bool {
+    let elig_n: u8 = basket_popcount(elig)
+    let target: u8 = if elig_n < BASKET_N { elig_n } else { BASKET_N }
+    let max_fillable: u8 = 0u8
+    for sec: u8 in 0u8..3u8 {
+        let avail: u8 = basket_sector_count(elig, sec)
+        let capped: u8 = if avail < BASKET_MAX_PER_SECTOR { avail } else { BASKET_MAX_PER_SECTOR }
+        max_fillable += capped
+    }
+    max_fillable >= target
+}
+
+/// Exact faithful mirror of `basket.choose()` in `src/undercurrent/basket.py`.
+///
+/// Pass 1: Keep eligible previously held stocks inside `rank < KEEP`, best-ranked first,
+///         respecting `MAX_PER_SECTOR`.
+/// Pass 2: Fill remaining slots up to `N` with best-ranked fresh eligible stocks,
+///         respecting `MAX_PER_SECTOR`.
+/// Pass 3: Fallback pass — if too few distinct sectors exist to reach `min(N, eligible)`,
+///         fill remaining slots ignoring the sector cap so the basket stays fully invested.
+pub fn basket_choose(prev_held: u8, elig: u8, rank_id: u8) -> u8 {
+    let out: u8 = 0u8
+    let out_n: u8 = 0u8
+    let s0: u8 = 0u8
+    let s1: u8 = 0u8
+    let s2: u8 = 0u8
+
+    // Build eligible ordering by descending forecast.
+    let order: Vec<u8> = []
+    for pos: u8 in 0u8..BASKET_UNIVERSE {
+        let st: u8 = basket_order_at(rank_id, pos)
+        if basket_has(elig, st) {
+            order.push(st)
+        }
+    }
+    let ord_len: u64 = order.len()
+    let target: u8 = if ord_len.to_u8() < BASKET_N { ord_len.to_u8() } else { BASKET_N }
+
+    // Pass 1: Keep held names inside KEEP band (best-ranked first), respecting sector cap.
+    for r: u64 in 0u64..ord_len {
+        if out_n >= BASKET_N { break }
+        if r.to_u8() >= BASKET_KEEP { break }
+        let st: u8 = order[r]
+        if basket_has(prev_held, st) {
+            let sec: u8 = basket_sector(st)
+            let cnt: u8 = if sec == 0u8 { s0 } else if sec == 1u8 { s1 } else { s2 }
+            if cnt < BASKET_MAX_PER_SECTOR {
+                out = out | basket_bit(st)
+                out_n += 1u8
+                if sec == 0u8 { s0 += 1u8 } else if sec == 1u8 { s1 += 1u8 } else { s2 += 1u8 }
+            }
+        }
+    }
+
+    // Pass 2: Fill remaining slots with best-ranked fresh names respecting sector cap.
+    for r: u64 in 0u64..ord_len {
+        if out_n >= BASKET_N { break }
+        let st: u8 = order[r]
+        if !basket_has(out, st) {
+            let sec: u8 = basket_sector(st)
+            let cnt: u8 = if sec == 0u8 { s0 } else if sec == 1u8 { s1 } else { s2 }
+            if cnt < BASKET_MAX_PER_SECTOR {
+                out = out | basket_bit(st)
+                out_n += 1u8
+                if sec == 0u8 { s0 += 1u8 } else if sec == 1u8 { s1 += 1u8 } else { s2 += 1u8 }
+            }
+        }
+    }
+
+    // Pass 3: Fallback pass — stay fully invested when too few sectors remain.
+    if out_n < target {
+        for r: u64 in 0u64..ord_len {
+            if out_n >= BASKET_N { break }
+            let st: u8 = order[r]
+            if !basket_has(out, st) {
+                out = out | basket_bit(st)
+                out_n += 1u8
+            }
+        }
+    }
+
+    out
+}
+
+/// Sums the actual per-stock weights produced by `basket_weight_bps` over the universe.
+pub fn basket_equal_weights_sum_bps(held: u8) -> u64 {
+    let total: u64 = 0u64
+    for s: u8 in 0u8..BASKET_UNIVERSE {
+        total += basket_weight_bps(held, s)
+    }
+    total
+}
+
+/// Individual equal weight in exact integer numerator/denominator `(1, k)` scaled to `10000` bps
+/// with largest-remainder allocation to the first `rem` held names.
+pub fn basket_weight_bps(held: u8, stock: u8) -> u64 {
+    if !basket_has(held, stock) {
+        return 0u64
+    }
+    let k: u64 = basket_popcount(held).to_u64()
+    let base: u64 = 10000u64 / k
+    let rem: u64 = 10000u64 % k
+    let idx: u64 = 0u64
+    for s: u8 in 0u8..stock {
+        if basket_has(held, s) { idx += 1u64 }
+    }
+    if idx < rem { base + 1u64 } else { base }
+}
+
+/// Turnover in bps (`sum(|w_new - w_old|)`) and round-trip trade cost in `bps * bps / 10000`
+/// (represented in exact scaled units `sum(max(w_new - w_old, 0) * cost_bps)` as `i64` so
+/// negativity bugs are detectable).
+pub fn basket_turnover_bps(old_held: u8, new_held: u8) -> i64 {
+    let total: i64 = 0
+    for s: u8 in 0u8..BASKET_UNIVERSE {
+        let wo: i64 = basket_weight_bps(old_held, s).to_i64()
+        let wn: i64 = basket_weight_bps(new_held, s).to_i64()
+        let diff: i64 = wn - wo
+        total += if diff < 0 { -diff } else { diff }
+    }
+    total
+}
+
+pub fn basket_trade_cost_scaled(old_held: u8, new_held: u8) -> i64 {
+    let total: i64 = 0
+    for s: u8 in 0u8..BASKET_UNIVERSE {
+        let wo: i64 = basket_weight_bps(old_held, s).to_i64()
+        let wn: i64 = basket_weight_bps(new_held, s).to_i64()
+        if wn > wo {
+            total += (wn - wo) * basket_stock_cost_bps(s).to_i64()
+        }
+    }
+    total
+}
+
+/// Checks hysteresis on `(prev_held -> new_held, elig, rank_id)`:
+/// Any eligible previously held stock inside `rank < KEEP` must remain held UNLESS:
+/// - `new_held` already holds `N` stocks, and either:
+///   - `s` was blocked by `MAX_PER_SECTOR` (already `MAX_PER_SECTOR` higher-ranked held stocks
+///     in the same sector), OR
+///   - there are already `N` higher-ranked eligible previously held stocks kept ahead of it.
+pub fn basket_hysteresis_ok(prev_held: u8, new_held: u8, elig: u8, rank_id: u8) -> bool {
+    for s: u8 in 0u8..BASKET_UNIVERSE {
+        if basket_has(prev_held, s) && basket_has(elig, s) {
+            let rs: u8 = basket_eligible_rank(elig, rank_id, s)
+            if rs < BASKET_KEEP && !basket_has(new_held, s) {
+                let sec_s: u8 = basket_sector(s)
+                let higher_kept: u8 = 0u8
+                let higher_same_sec_kept: u8 = 0u8
+                for q: u8 in 0u8..BASKET_UNIVERSE {
+                    if basket_has(new_held, q) {
+                        let rq: u8 = basket_eligible_rank(elig, rank_id, q)
+                        if rq < rs && basket_has(prev_held, q) {
+                            higher_kept += 1u8
+                            if basket_sector(q) == sec_s {
+                                higher_same_sec_kept += 1u8
+                            }
+                        }
+                    }
+                }
+                let forced_by_n: bool = higher_kept >= BASKET_N
+                let forced_by_cap: bool = higher_same_sec_kept >= BASKET_MAX_PER_SECTOR
+                if !forced_by_n && !forced_by_cap {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Compact finite state for the weekly basket hysteresis machine.
+///
+/// When `settled == true`, `held` is the post-rebalance basket matching `(elig, rank_id)`.
+/// When `settled == false`, the environment changed eligibility or ranking and a `Rebalance`
+/// transition must restore every safety invariant.
+@derive(Eq, Ord, Hash, Copy)
+pub struct BasketState {
+    pub held: u8,
+    pub elig: u8,
+    pub rank_id: u8,
+    pub settled: bool,
+    pub faults: u8,
+}
+
+/// Actions driving the basket state machine.
+@derive(Eq, Ord, Hash, Copy)
+pub enum BasketAct {
+    /// Rotate forecast rankings to a new curated profile.
+    RotateRank { next_rank: u8 },
+    /// Delist or mark stock `who` illiquid (removes from eligible universe).
+    Delist { who: u8 },
+    /// Re-admit stock `who` to the eligible universe.
+    Relist { who: u8 },
+    /// Jump straight to sector-0-only eligibility (stress triggers fallback pass).
+    SectorStress,
+    /// Execute weekly `choose()` + equal weights + turnover & trade-cost calculation.
+    Rebalance,
+}
+
+pub fn basket_act_name(a: BasketAct) -> str {
+    match a {
+        BasketAct.RotateRank { next_rank } => "rotate-${next_rank}",
+        BasketAct.Delist { who } => "delist-${who}",
+        BasketAct.Relist { who } => "relist-${who}",
+        BasketAct.SectorStress => "sector-stress",
+        BasketAct.Rebalance => "rebalance",
+    }
+}
+
+/// Computes the exact transition fault bitmask for `(prev_held -> new_held)`.
+pub fn basket_transition_faults(prev_held: u8, new_held: u8, elig: u8, rank_id: u8) -> u8 {
+    let f: u8 = 0u8
+    let k: u8 = basket_popcount(new_held)
+    if k > 0u8 && basket_equal_weights_sum_bps(new_held) != 10000u64 {
+        f = f | FAULT_WEIGHTS
+    }
+    let to_bps: i64 = basket_turnover_bps(prev_held, new_held)
+    if to_bps < 0 || to_bps > 20000 {
+        f = f | FAULT_TURNOVER
+    }
+    let cost_sc: i64 = basket_trade_cost_scaled(prev_held, new_held)
+    if cost_sc < 0 {
+        f = f | FAULT_COST
+    }
+    if !basket_hysteresis_ok(prev_held, new_held, elig, rank_id) {
+        f = f | FAULT_HYSTERESIS
+    }
+    f
+}
+
+/// Faithful model of `src/undercurrent/basket.py`.
+@derive(Copy)
+pub struct BasketModel {}
+
+/// Which deliberate bug a mutant model injects for `verify.breaks` mutation testing.
+@derive(Eq, Ord, Hash, Copy)
+pub enum BasketBug {
+    /// Forgets to evict delisted/illiquid held stocks (violates `no_ineligible_held`).
+    KeepDelisted,
+    /// Ignores `MAX_PER_SECTOR` cap during Pass 1/2 (violates `sector_cap_when_feasible`).
+    IgnoreSectorCap,
+    /// Drops hysteresis KEEP pass completely (violates `hysteresis_respected`).
+    DropHysteresis,
+}
+
+/// Buggy mutant model used to prove the specification catches real regressions.
+@derive(Copy)
+pub struct BuggyBasketModel { pub bug: BasketBug }
+
+pub fn basket_choices(s: BasketState, mut out: Vec<BasketAct>) {
+    if !s.settled {
+        out.push(BasketAct.Rebalance)
+        return
+    }
+    // Environment transitions from any settled state (keeps state space compact and faithful
+    // to weekly cadence: market moves between rebalances, then rebalance runs).
+    for r: u8 in 0u8..BASKET_RANK_PROFILES {
+        if r != s.rank_id {
+            out.push(BasketAct.RotateRank { next_rank: r })
+        }
+    }
+    for i: u8 in 0u8..BASKET_UNIVERSE {
+        if basket_has(s.elig, i) {
+            out.push(BasketAct.Delist { who: i })
+        } else {
+            out.push(BasketAct.Relist { who: i })
+        }
+    }
+    if s.elig != 7u8 {
+        out.push(BasketAct.SectorStress)
+    }
+}
+
+pub fn basket_step_with(s: BasketState, a: BasketAct, bug: Option<BasketBug>) -> Option<BasketState> {
+    match a {
+        BasketAct.RotateRank { next_rank } => {
+            if !s.settled || next_rank >= BASKET_RANK_PROFILES || next_rank == s.rank_id {
+                .None
+            } else {
+                .Some(BasketState { held: s.held, elig: s.elig, rank_id: next_rank, settled: false, faults: 0u8 })
+            }
+        },
+        BasketAct.Delist { who } => {
+            if !s.settled || who >= BASKET_UNIVERSE || !basket_has(s.elig, who) {
+                .None
+            } else {
+                .Some(BasketState {
+                    held: s.held,
+                    elig: s.elig & (BASKET_FULL_ELIG ^ basket_bit(who)),
+                    rank_id: s.rank_id,
+                    settled: false,
+                    faults: 0u8,
+                })
+            }
+        },
+        BasketAct.Relist { who } => {
+            if !s.settled || who >= BASKET_UNIVERSE || basket_has(s.elig, who) {
+                .None
+            } else {
+                .Some(BasketState {
+                    held: s.held,
+                    elig: s.elig | basket_bit(who),
+                    rank_id: s.rank_id,
+                    settled: false,
+                    faults: 0u8,
+                })
+            }
+        },
+        BasketAct.SectorStress => {
+            if !s.settled || s.elig == 7u8 {
+                .None
+            } else {
+                // Only stocks 0, 1, 2 (all sector 0) remain eligible; triggers fallback pass.
+                .Some(BasketState { held: s.held, elig: 7u8, rank_id: 0u8, settled: false, faults: 0u8 })
+            }
+        },
+        BasketAct.Rebalance => {
+            if s.settled {
+                return .None
+            }
+            let new_held: u8 = match bug {
+                .None => basket_choose(s.held, s.elig, s.rank_id),
+                .Some(BasketBug.KeepDelisted) => {
+                    // BUG: fails to filter delisted names out of `prev_held` before capping to N,
+                    // so a delisted name occupies a slot (`size_exact` still holds!) while
+                    // violating `no_ineligible_held`.
+                    let kept_delisted: u8 = s.held & (BASKET_FULL_ELIG ^ s.elig)
+                    let out: u8 = 0u8
+                    let cnt: u8 = 0u8
+                    for s_idx: u8 in 0u8..BASKET_UNIVERSE {
+                        if basket_has(kept_delisted, s_idx) && cnt < BASKET_N {
+                            out = out | basket_bit(s_idx)
+                            cnt += 1u8
+                        }
+                    }
+                    let base: u8 = basket_choose(s.held, s.elig, s.rank_id)
+                    for pos: u8 in 0u8..BASKET_UNIVERSE {
+                        let st: u8 = basket_order_at(s.rank_id, pos)
+                        if basket_has(base, st) && !basket_has(out, st) && cnt < BASKET_N {
+                            out = out | basket_bit(st)
+                            cnt += 1u8
+                        }
+                    }
+                    out
+                },
+                .Some(BasketBug.IgnoreSectorCap) => {
+                    // BUG: faithful Pass 1 (KEEP hysteresis) + Pass 2 (fresh fill), only omitting
+                    // the `MAX_PER_SECTOR` cap check — isolates `sector-cap` cleanly.
+                    let out: u8 = 0u8
+                    let cnt: u8 = 0u8
+                    let order: Vec<u8> = []
+                    for pos: u8 in 0u8..BASKET_UNIVERSE {
+                        let st: u8 = basket_order_at(s.rank_id, pos)
+                        if basket_has(s.elig, st) {
+                            order.push(st)
+                        }
+                    }
+                    let ord_len: u64 = order.len()
+                    for r: u64 in 0u64..ord_len {
+                        if cnt >= BASKET_N || r.to_u8() >= BASKET_KEEP { break }
+                        let st: u8 = order[r]
+                        if basket_has(s.held, st) {
+                            out = out | basket_bit(st)
+                            cnt += 1u8
+                        }
+                    }
+                    for r: u64 in 0u64..ord_len {
+                        if cnt >= BASKET_N { break }
+                        let st: u8 = order[r]
+                        if !basket_has(out, st) {
+                            out = out | basket_bit(st)
+                            cnt += 1u8
+                        }
+                    }
+                    out
+                },
+                .Some(BasketBug.DropHysteresis) => {
+                    // BUG: calls choose with prev_held = 0, ignoring KEEP band hysteresis.
+                    basket_choose(0u8, s.elig, s.rank_id)
+                },
+            }
+            let faults: u8 = basket_transition_faults(s.held, new_held, s.elig, s.rank_id)
+            .Some(BasketState { held: new_held, elig: s.elig, rank_id: s.rank_id, settled: true, faults })
+        },
+    }
+}
+
+pub fn basket_check_faults(s: BasketState) -> u8 {
+    if !s.settled {
+        return 0u8
+    }
+    let mask: u8 = 0u8
+    let held_n: u8 = basket_popcount(s.held)
+    let elig_n: u8 = basket_popcount(s.elig)
+    let target: u8 = if elig_n < BASKET_N { elig_n } else { BASKET_N }
+
+    // 1. size_exact: held_count == min(N, eligible_count)
+    if held_n != target {
+        mask = mask | FAULT_SIZE_EXACT
+    }
+
+    // 2. no_ineligible_held: every held stock is currently eligible
+    if (s.held & (BASKET_FULL_ELIG ^ s.elig)) != 0u8 {
+        mask = mask | FAULT_INELIGIBLE_HELD
+    }
+
+    // 3. sector_cap_when_feasible: no sector exceeds MAX_PER_SECTOR when cap is feasible
+    if basket_cap_feasible(s.elig) {
+        for sec: u8 in 0u8..3u8 {
+            if basket_sector_count(s.held, sec) > BASKET_MAX_PER_SECTOR {
+                mask = mask | FAULT_SECTOR_CAP
+                break
+            }
+        }
+    }
+
+    // 4-6. transition-level faults: weights, turnover, cost, hysteresis
+    mask | s.faults
+}
+
+pub fn basket_init(mut out: Vec<BasketState>) {
+    let init_held: u8 = basket_choose(0u8, BASKET_FULL_ELIG, 0u8)
+    out.push(BasketState { held: init_held, elig: BASKET_FULL_ELIG, rank_id: 0u8, settled: true, faults: 0u8 })
+}
